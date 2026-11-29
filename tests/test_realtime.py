@@ -572,3 +572,28 @@ def test_timeout_is_not_retried(env):
     assert err.value.code == "timeout"
     assert time.perf_counter() - t0 < 0.3             # 타임아웃 1회분만 기다린다
     assert server.calls["/api/v1/prices"] - before == 1
+
+
+def test_prices_are_checked_more_often_near_the_exit_prices(env):
+    """손절가·목표가에 가까워지면 더 짧은 간격으로 가격을 확인한다 (멀리 있을 때는 그대로)."""
+    clock, _server, client, conn = env
+    sc = _scanner(client, conn, clock)
+    _seed_tape(sc)
+    clock.set(BOUNDARY + timedelta(seconds=1))
+    pos = sc.on_minute_close(BOUNDARY)[0]                 # 99,300 에 삼. 목표 100,200 / 손절 98,800
+    sid = pos.spec.id
+    assert sc.watch_interval(0.5) == 0.5                  # 진입 직후: 둘 다 멀다
+    sc.tape.add(sid, clock.now(), 99_050.0)               # 손절가까지 250원 (0.25%): 아직 멀다
+    assert sc.watch_interval(0.5) == 0.5
+    sc.tape.add(sid, clock.now(), 98_950.0)               # 150원 (0.15%): 가깝다
+    assert sc.watch_interval(0.5) == 0.2
+    sc.tape.add(sid, clock.now(), 100_050.0)              # 목표가까지 150원
+    assert sc.watch_interval(0.5) == 0.2
+    assert sc.watch_interval(0.1) == 0.1                  # 이미 더 짧은 간격이면 그대로
+    sc.close()
+    off = _scanner(client, conn, clock, near_poll_seconds=0)
+    off.positions[sid] = pos
+    off.tape.add(sid, clock.now(), 98_900.0)
+    assert off.watch_interval(0.5) == 0.5                 # 끄면 항상 보유 중 간격
+    assert off.warm_connections == 9                      # 후보 3개 × (분봉 + 호가 + 유의사항)
+    off.close()

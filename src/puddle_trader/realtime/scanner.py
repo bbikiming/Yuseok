@@ -168,6 +168,8 @@ class Scanner:
         speculative_books: int = 5,
         max_book_age_seconds: float = 0.3,
         max_signal_age_seconds: float = 10.0,
+        near_poll_seconds: float | None = 0.2,
+        near_barrier_rate: float = 0.002,
         warnings_fn=None,
         calendar_fn=None,
         market_guard: dict[str, Any] | None = None,
@@ -219,11 +221,15 @@ class Scanner:
         # 스레드 수 = 분봉 병렬 조회(workers) + 호가 선조회(speculative_books).
         # 호가 선조회가 분봉 조회 뒤에 줄 서면 왕복이 한 번 더 든다.
         self._pool_size = max(1, workers) + max(0, speculative_books) * (2 if warnings_fn else 1)
-        # 사전 연결 수. 후보 1개가 연결 2~3개(분봉 + 호가 + 유의사항)를 쓴다. 기본 6개면 동시
-        # 후보 2~3개까지 새 연결 없이 처리한다. 더 늘리면 사전 연결 요청 자체가 초당 한도를
-        # 넘길 수 있다.
-        self.warm_connections = (min(self._pool_size, 6) if warm_connections is None
+        # 사전 연결 수. 후보 1개가 연결 2~3개(분봉 + 호가 + 유의사항)를 쓴다. 기본 9개면 동시
+        # 후보 3개까지 새 연결 없이 처리한다. 그보다 많은 동시 신호는 드물고, 더 늘리면 사전
+        # 연결 요청 자체가 초당 한도를 넘길 수 있다.
+        self.warm_connections = (min(self._pool_size, 9) if warm_connections is None
                                  else warm_connections)
+        # 들고 있는 종목의 가격이 손절가·목표가에서 이 비율(진입가 대비) 안으로 들어오면
+        # near_poll_seconds 간격으로 더 자주 확인한다. 멀리 있을 때는 한도를 아낀다.
+        self.near_poll = near_poll_seconds
+        self.near_rate = near_barrier_rate
         # 후보가 이 수 이하이면 분봉과 동시에 호가도 미리 조회한다 (왕복 1회 절약).
         self.speculative_books = speculative_books
         # 선조회한 호가가 이보다 오래됐으면(직전 봉 확정을 기다리느라) 진입 직전에 다시 조회한다.
@@ -589,6 +595,23 @@ class Scanner:
         self.stats.count("warm_pings", n)
         return [self._pool.submit(one) for _ in range(n)]
 
+    def watch_interval(self, holding_interval: float) -> float:
+        """들고 있는 동안 가격을 확인하는 간격.
+
+        손절가나 목표가에 가까워진 종목이 있으면 near_poll 간격으로 줄인다. 손절이 늦게
+        감지될수록 더 낮은 값에 팔게 되는데, 그 지연의 대부분이 이 간격이다.
+        """
+        if not self.near_poll or self.near_poll >= holding_interval:
+            return holding_interval
+        for sid, pos in self.positions.items():
+            last = self.tape.last(sid)
+            if last is None:
+                continue
+            band = pos.entry_price * self.near_rate
+            if last - pos.sl <= band or pos.tp - last <= band:
+                return self.near_poll
+        return holding_interval
+
     def _wait_all(self, futures: list[Future], pump, pump_interval: float) -> None:
         """futures 가 끝날 때까지 기다린다. 포지션을 들고 있으면 그동안에도 pump(가격 폴링)를
         돌려 손절 감시가 멈추지 않게 한다."""
@@ -792,7 +815,8 @@ class Scanner:
         """장중 반복.
 
         - poll_interval 마다 가격 폴링. 포지션 보유 중에는 poll_interval_holding 으로 더 자주
-          본다 (손절 감지 지연 = 폴링 간격 + 응답 시간).
+          보고, 손절가·목표가에 가까워지면 near_poll_seconds 로 더 줄인다 (watch_interval).
+          손절 감지 지연 = 폴링 간격 + 응답 시간.
         - 분이 바뀌면 probe_start_seconds 뒤부터 후보 종목의 분봉을 조회한다. 직전 봉이
           확정될 때까지의 대기는 _completed_bars 가 처리한다.
         - 분 마감 warm_lead_seconds 전에 연결을 미리 맺는다.
@@ -834,7 +858,8 @@ class Scanner:
                             # 시작 직후이거나 루프가 밀린 경우: 이미 오래된 봉은 건너뛴다.
                             self.stats.count("stale_boundaries_skipped")
                         else:
-                            for pos in self.on_minute_close(boundary, pump, holding_interval):
+                            for pos in self.on_minute_close(
+                                    boundary, pump, self.watch_interval(holding_interval)):
                                 if on_event:
                                     on_event("entry", pos)
                     next_boundary = boundary + ONE_MINUTE
@@ -853,7 +878,8 @@ class Scanner:
                     announced = block
                     if on_event:
                         on_event("halt" if block else "resume", block)
-            interval = holding_interval if self.positions else poll_interval
+            interval = (self.watch_interval(holding_interval) if self.positions
+                        else poll_interval)
             stop.wait(self._next_wait(self.now_fn(), done_boundary, interval,
                                       probe_start_seconds, warm_lead_seconds, warmed_for))
 

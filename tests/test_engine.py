@@ -98,3 +98,31 @@ def test_entry_model_changes_fill_price():
     }
     # 다음 봉: 시가 99,300 / 고가 99,600 / 종가 99,500. 각각 +1틱
     assert fills == {"open": 99400, "mid": 99500, "worst": 99700}
+
+
+def test_signal_cache_gives_the_same_trades_as_computing_every_time():
+    """그리드는 조합만 바꿔 같은 봉을 여러 번 돈다. 신호 판단을 나눠 써도 결과가 같아야 한다."""
+    data = {f"KR:{k}": {DAY: day_with_outcome(DAY, kind),
+                        date(2026, 3, 26): day_with_outcome(date(2026, 3, 26), "loss")}
+            for k, kind in enumerate(("win", "loss", "timeout", "both"))}
+    costs = dict.fromkeys(data, COST)
+    cache = engine.SignalCache()
+    for ex in (EX, engine.ExitParams(take_profit_rate=0.012, stop_loss_rate=-0.006)):
+        for ses in (SES, engine.SessionParams(skip_open_minutes=30)):
+            plain = engine.run(data, costs, DET, ex, ses)
+            cached = engine.run(data, costs, DET, ex, ses, cache=cache)
+            assert [t.to_dict() for t in cached] == [t.to_dict() for t in plain]
+            assert plain or ses.skip_open_minutes == 30
+    # 탐지 조건이 다르면 따로 계산한다 (앞의 결과를 잘못 재사용하지 않는다)
+    strict = DetectorParams(min_drop_rate=-0.03)
+    assert engine.run(data, costs, strict, EX, SES, cache=cache) == []
+    assert engine.run(data, costs, DET, EX, SES, cache=cache)
+
+
+def test_day_signals_lists_only_bars_where_the_rule_fires():
+    bars = day_with_outcome(DAY, "win")
+    found = engine.day_signals(bars, DET)
+    # 09:35 봉에서 신호가 난다. 그다음 봉도 조건에 맞지만, 보유 중이라 실제로는 건너뛴다.
+    assert [i for i, _sig in found][0] == 35 and all(i >= 35 for i, _sig in found)
+    assert len(engine.simulate_day("KR:T", bars, DET, EX, SES, COST)) == 1
+    assert engine.day_signals(bars[:1], DET) == []

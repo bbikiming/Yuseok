@@ -99,13 +99,14 @@ def _run_combo(
     limits: engine.LimitParams,
     mfilter: engine.MarketFilter | None,
     days: set[date] | None,
+    cache: engine.SignalCache | None = None,
 ) -> list[engine.Trade]:
     det2 = replace(det, min_drop_rate=combo["min_drop_rate"], max_drop_rate=combo["max_drop_rate"])
     ex2 = replace(ex, take_profit_rate=combo["take_profit_rate"],
                   stop_loss_rate=combo["stop_loss_rate"])
     ses2 = replace(session, skip_open_minutes=combo["skip_open_minutes"])
     return engine.run(data, costs, det2, ex2, ses2, limits,
-                      mfilter if combo["market_filter"] else None, days)
+                      mfilter if combo["market_filter"] else None, days, cache)
 
 
 def _summ(trades: list[engine.Trade]) -> dict[str, Any]:
@@ -160,9 +161,11 @@ def run_grid(
         sub = {sid: v for sid, v in data.items() if groups[sid] == group}
         days = all_days(sub)
         train, test = split_days(days, train_ratio)
+        cache = engine.SignalCache()      # 조합마다 같은 신호 판단을 다시 계산하지 않는다
         rows = []
         for combo in combos:
-            m = _summ(_run_combo(sub, costs, combo, det, ex, session, limits, mfilter, train))
+            m = _summ(_run_combo(sub, costs, combo, det, ex, session, limits, mfilter, train,
+                                 cache))
             rows.append({"combo": combo, "in_sample": m})
         eligible = [r for r in rows if r["in_sample"]["n"] >= min_in]
         best = max(eligible, key=lambda r: r["in_sample"]["expectancy"], default=None)
@@ -175,7 +178,7 @@ def run_grid(
         }
         if best is not None:
             oos_trades = _run_combo(sub, costs, best["combo"], det, ex, session, limits,
-                                    mfilter, test)
+                                    mfilter, test, cache)
             oos = _summ(oos_trades)
             ok, reasons = metrics.passes(oos, min_out)
             if best["in_sample"]["expectancy"] <= 0:

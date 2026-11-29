@@ -199,7 +199,9 @@ def watch(
                 max_signal_age_seconds=float(rt.get("max_signal_age_seconds", 10.0)),
                 settle_seconds=float(rt.get("settle_seconds", 1.0)),
                 probe_interval_seconds=float(rt.get("probe_interval_seconds", 0.15)),
-                warm_connections=int(rt.get("warm_connections", 6)),
+                near_poll_seconds=float(rt.get("poll_interval_near_seconds", 0.2)),
+                near_barrier_rate=float(rt.get("near_barrier_rate", 0.002)),
+                warm_connections=int(rt.get("warm_connections", 9)),
             )
             typer.echo(f"[WATCH] paper 모드, 종목 {len(specs)}개. Ctrl-C 로 종료.")
             if not scanner.in_session(datetime.now(repo.KST)):

@@ -163,6 +163,33 @@ class Trade:
         return asdict(self)
 
 
+class SignalCache:
+    """같은 봉·같은 탐지 조건의 신호 판단을 한 번만 계산해 둔다.
+
+    그리드는 목표가·손절가·장세 필터만 다른 조합을 여러 번 돌리는데, 신호가 났는지는
+    그 값들과 무관하다 (봉과 탐지 조건만으로 정해진다). 계산 시간의 대부분이 이 판단이라,
+    조합 사이에 결과를 나눠 쓰면 같은 결과를 훨씬 빨리 얻는다.
+    """
+
+    def __init__(self) -> None:
+        self._days: dict[tuple, list[tuple[int, Any]]] = {}
+
+    def signals(self, symbol_id: str, day: date, det: DetectorParams, session: SessionParams,
+                bars: list[Bar]) -> list[tuple[int, Any]]:
+        """그 종목·그 날의 신호 목록. 탐지 조건이나 거래 시간이 다르면 따로 둔다."""
+        key = (symbol_id, day, repr(det), session.open, session.close)
+        found = self._days.get(key)
+        if found is None:
+            found = self._days[key] = day_signals(bars, det)
+        return found
+
+
+def day_signals(bars: list[Bar], det: DetectorParams) -> list[tuple[int, Any]]:
+    """하루치 봉에서 신호가 난 곳: [(봉 번호, 신호)]. 마지막 봉은 다음 봉이 없어 제외한다."""
+    return [(i, sig) for i in range(len(bars) - 1)
+            if (sig := evaluate(bars, i, det)) is not None]
+
+
 def _at(day: date, t: time, tz) -> datetime:
     return datetime.combine(day, t, tzinfo=tz)
 
@@ -176,6 +203,7 @@ def simulate_day(
     cost: CostModel,
     limits: LimitParams | None = None,
     market_filter: MarketFilter | None = None,
+    cache: SignalCache | None = None,
 ) -> list[Trade]:
     """한 종목의 하루치 1분봉(시간순, 완성봉)으로 거래를 시뮬레이션한다."""
     limits = limits or LimitParams()
@@ -187,20 +215,24 @@ def simulate_day(
     entry_until = session_close - timedelta(minutes=session.skip_close_minutes)
     bars = [b for b in bars if session_open <= b.ts < session_close]
 
+    signals = (cache.signals(symbol_id, day, det, session, bars) if cache is not None
+               else day_signals(bars, det))
+    one_minute = timedelta(minutes=1)
+    max_gap = timedelta(minutes=session.max_entry_gap_minutes)
     trades: list[Trade] = []
     blocked_until = entry_from
-    i = 0
-    while i < len(bars) - 1 and len(trades) < limits.max_symbol_entries_per_day:
-        sig_bar = bars[i]
-        sig_close_ts = sig_bar.ts + timedelta(minutes=1)
-        if sig_close_ts < blocked_until or sig_close_ts >= entry_until:
-            i += 1
+    next_free = 0                    # 이 봉 번호부터 다시 진입할 수 있다 (보유 중에는 건너뛴다)
+    for i, signal in signals:
+        if len(trades) >= limits.max_symbol_entries_per_day:
+            break
+        if i < next_free:
             continue
-        signal = evaluate(bars, i, det)
+        sig_bar = bars[i]
+        sig_close_ts = sig_bar.ts + one_minute
+        if sig_close_ts < blocked_until or sig_close_ts >= entry_until:
+            continue
         nxt = bars[i + 1]
-        gap_ok = nxt.ts - sig_bar.ts <= timedelta(minutes=session.max_entry_gap_minutes)
-        if signal is None or not gap_ok or (market_filter and market_filter.blocks(sig_bar.ts)):
-            i += 1
+        if nxt.ts - sig_bar.ts > max_gap or (market_filter and market_filter.blocks(sig_bar.ts)):
             continue
 
         if ex.entry_model == "worst":
@@ -248,7 +280,7 @@ def simulate_day(
         )
         cooldown = limits.after_loss_minutes if result == "LOSS" else limits.after_trade_minutes
         blocked_until = bars[j].ts + timedelta(minutes=1 + cooldown)
-        i = j + 1
+        next_free = j + 1
     return trades
 
 
@@ -295,8 +327,12 @@ def run(
     limits: LimitParams | None = None,
     market_filter: MarketFilter | None = None,
     days: set[date] | None = None,
+    cache: SignalCache | None = None,
 ) -> list[Trade]:
-    """data: {symbol_id: {거래일: 1분봉}}. days 를 주면 그 날짜만 시뮬레이션한다."""
+    """data: {symbol_id: {거래일: 1분봉}}. days 를 주면 그 날짜만 시뮬레이션한다.
+
+    cache: 같은 data 로 조합만 바꿔 여러 번 돌릴 때 넘기면 신호 판단을 다시 계산하지 않는다.
+    """
     limits = limits or LimitParams()
     trades: list[Trade] = []
     for sid, by_day in data.items():
@@ -304,6 +340,7 @@ def run(
             if days is not None and d not in days:
                 continue
             trades.extend(
-                simulate_day(sid, bars, det, ex, session, costs[sid], limits, market_filter)
+                simulate_day(sid, bars, det, ex, session, costs[sid], limits, market_filter,
+                             cache)
             )
     return apply_day_limits(trades, limits, ex.stop_loss_rate)
