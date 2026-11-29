@@ -307,6 +307,15 @@ class UiApp:
             if kind == "resume":
                 self._event("다시 신호를 기다려요")
                 return
+            if kind == "close":        # 장이 끝났다. 하루에 한 번, 정해진 때에 정리해서 알린다
+                self._event("오늘 장이 끝났어요")
+                try:
+                    self.notifier.submit(
+                        "alert", *service.day_summary_notice(conn, AppConfig.load(), obj,
+                                                             self.demo))
+                except Exception:  # noqa: BLE001 - 알림 때문에 감시가 멈추면 안 된다
+                    pass
+                return
             task.set(message=f"종목 {len(specs)}개를 지켜보는 중")
             try:      # 알림은 뒤에서 나간다. 문구를 만들다 실패해도 감시는 계속한다
                 links = self.signal_links(obj.signal_id)      # 알림을 누르면 이 신호 화면이 열린다
@@ -454,6 +463,13 @@ class UiApp:
         for s, c in zip(symbols, checks, strict=True):
             s["check"] = c
         return symbols
+
+    def quote_age(self) -> float | None:
+        """마지막으로 가격을 확인한 지 몇 초 지났는가. 감시 중이 아니거나 아직 없으면 None."""
+        scanner = self._scanner
+        if scanner is None or scanner.last_quote_at is None:
+            return None
+        return max(0.0, (self.now_fn() - scanner.last_quote_at).total_seconds())
 
     def throttled(self) -> bool:
         """증권사가 요청이 너무 잦다고 해서(429) 지금 스스로 속도를 낮춘 상태인가."""

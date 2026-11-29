@@ -232,6 +232,7 @@ class Scanner:
         self._cal_open = True
         self._cal_retry_at: datetime | None = None
         self._api_errors = 0                  # 연속으로 실패한 가격 조회 수
+        self.last_quote_at: datetime | None = None   # 마지막으로 가격 조회에 성공한 시각
         self._api_pause_until: datetime | None = None
         self.prefilter = prefilter
         self.prefilter_ratio = prefilter_ratio
@@ -364,6 +365,7 @@ class Scanner:
         """
         if ok:
             self._api_errors = 0
+            self.last_quote_at = now      # 화면이 "가격을 몇 초 전에 확인했는지" 보여준다
             return
         self._api_errors += 1
         guard = self.limits.guard
@@ -1000,6 +1002,7 @@ class Scanner:
                             if poll_interval_holding else poll_interval)
         announced: str | None = None       # 마지막으로 알린 '새로 사지 않는 이유'
         shadow_checked: datetime | None = None
+        session_day = closed_day = None    # 장중이었던 날 / 마감을 알린 날
 
         def pump() -> None:
             """분 마감 조회를 기다리는 동안의 가격 폴링 (손절 감시)."""
@@ -1019,6 +1022,7 @@ class Scanner:
         while not stop.is_set():
             now = self.now_fn()
             if self.in_session(now):
+                session_day = now.date()
                 try:
                     for trade in self.poll(now):
                         if on_event:
@@ -1052,6 +1056,11 @@ class Scanner:
                     announced = block
                     if on_event:
                         on_event("halt" if block else "resume", block)
+            elif session_day == now.date() and closed_day != session_day and not self.positions:
+                # 오늘 장이 끝났다. 하루에 한 번만 알린다 (하루 정리 알림에 쓴다).
+                closed_day = session_day
+                if on_event:
+                    on_event("close", session_day)
             minute = now.replace(second=0, microsecond=0)
             if self._shadow_open and minute != shadow_checked and not self.positions:
                 # 1분에 한 번만, 장이 끝난 뒤에도 확정한다. 분봉 조회가 이 루프를 잠깐 붙잡으므로

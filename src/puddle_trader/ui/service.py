@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from .. import notify, risk
@@ -215,8 +215,74 @@ def history(conn: sqlite3.Connection, cfg: AppConfig, limit: int = 200) -> dict[
             "losses": sum(1 for t in closed if t["result"] == "LOSS"),
             "timeouts": sum(1 for t in closed if t["result"] in ("TIMEOUT", "WEAK_WIN")),
             "net_total": sum(nets),
+            # 지금까지 수수료·거래세로 나간 돈 (원, 양수). 이기든 지든 나간다.
+            "costs_total": -sum(t["amounts"]["commission"] + t["amounts"]["tax"] for t in closed),
         },
     }
+
+
+def period_totals(conn: sqlite3.Connection, cfg: AppConfig, today: date) -> dict[str, Any]:
+    """이번 주(월요일부터)·이번 달에 끝난 연습 매매의 합계와, 지금까지 나간 수수료·세금.
+
+    홈에는 장중에 오르내리는 숫자 대신 이 느린 숫자를 보여준다.
+    """
+    closed = [t for t in history(conn, cfg, limit=5000)["trades"] if "amounts" in t]
+    monday = (today - timedelta(days=today.weekday())).isoformat()
+    month = today.isoformat()[:7]
+
+    def total(rows: list[dict[str, Any]]) -> dict[str, int]:
+        return {"closed": len(rows), "net": sum(t["amounts"]["net"] for t in rows)}
+
+    return {
+        "week": total([t for t in closed if monday <= t["entry_time"][:10] <= today.isoformat()]),
+        "month": total([t for t in closed if t["entry_time"][:7] == month]),
+        "costs_total": -sum(t["amounts"]["commission"] + t["amounts"]["tax"] for t in closed),
+    }
+
+
+TRACK_MIN = 30   # 같은 규칙의 지난 결과를 "몇 번 중 몇 번"으로 말하려면 필요한 수
+
+
+def rule_track(conn: sqlite3.Connection, signal_id: str) -> dict[str, Any]:
+    """이 매매와 같은 규칙(설정 지문)으로 끝난 연습 매매가 지금까지 어떻게 끝났는가.
+
+    설명이 믿음만 키우지 않게, 이유 옆에 실제 빈도를 함께 보여준다. 모자라면 말하지 않는다.
+    """
+    row = conn.execute("SELECT config_hash FROM paper_trades WHERE signal_id = ?",
+                       (signal_id,)).fetchone()
+    if row is None:
+        return {"n": 0, "wins": 0, "losses": 0, "enough": False, "need": TRACK_MIN}
+    if row["config_hash"] is None:
+        where, args = "config_hash IS NULL", ()
+    else:
+        where, args = "config_hash = ?", (row["config_hash"],)
+    rates = [float(r["pnl_rate"]) for r in conn.execute(
+        "SELECT pnl_rate FROM paper_trades WHERE exit_time IS NOT NULL AND pnl_rate IS NOT NULL "
+        f"AND result != 'INVALID' AND {where}", args)]
+    wins = sum(1 for r in rates if r > 0)
+    return {"n": len(rates), "wins": wins, "losses": len(rates) - wins,
+            "enough": len(rates) >= TRACK_MIN, "need": TRACK_MIN}
+
+
+def day_summary_notice(conn: sqlite3.Connection, cfg: AppConfig, day: date,
+                       demo: bool = False) -> tuple[str, str]:
+    """장이 끝났을 때 하루에 한 번 보내는 정리 알림 (제목, 본문)."""
+    trades = [t for t in history(conn, cfg, limit=500)["trades"]
+              if t["entry_time"][:10] == day.isoformat()]
+    closed = [t for t in trades if "amounts" in t]
+    head = "[조치 불필요] 오늘 연습 정리" + (" (데모)" if demo else "")
+    if not trades:
+        return head, "오늘은 조건이 맞는 신호가 없어서 연습 매매를 하지 않았어요."
+    net = sum(t["amounts"]["net"] for t in closed)
+    wins = sum(1 for t in closed if t["result"] == "WIN")
+    losses = sum(1 for t in closed if t["result"] == "LOSS")
+    body = (f"연습 매매 {len(closed)}번 (목표가 {wins}번 · 손절 {losses}번 · "
+            f"그 밖 {len(closed) - wins - losses}번), 합계 {notify._signed(net)} "
+            "(수수료·세금 뺀 뒤).")
+    unknown = len(trades) - len(closed)
+    if unknown:
+        body += f" 결과를 확인하지 못한 매매 {unknown}건."
+    return head, body + " 실제 주문은 나가지 않았어요."
 
 
 def signal_detail(conn: sqlite3.Connection, cfg: AppConfig,
@@ -244,6 +310,7 @@ def signal_detail(conn: sqlite3.Connection, cfg: AppConfig,
         "bars": bars, "window_minutes": window,
         "max_hold_minutes": int(cfg.strategy.get("exit", {}).get("max_hold_minutes", 15)),
     }
+    out["track"] = rule_track(conn, signal_id)
     if trade is not None:
         row = _trade_row(cfg, meta, trade)
         out["trade"] = row

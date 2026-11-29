@@ -355,7 +355,8 @@ const SIDE = [
   ["recent", "최근 본", ICON.history],
   ["live", "실시간", ICON.signals],
 ];
-let sideTab = store.get("pt-side", window.innerWidth >= 1360 ? "invest" : "");
+// 옆 패널은 기본으로 접어 둔다. 장중에 오르내리는 손익을 계속 보면 규칙에 손대고 싶어진다.
+let sideTab = store.get("pt-side", "");
 let sideHtml = "";
 function rememberSignal(d) {      // 신호 상세를 열면 '최근 본'에 남긴다 (이 브라우저에만)
   const list = store.get("pt-recent", []).filter((x) => x.id !== d.signal_id);
@@ -519,6 +520,11 @@ ${resultChip(t)}${amt}</li>`;
 }
 
 /* ---------- 홈 ---------- */
+const STALE_QUOTE = 15;   // 가격을 이만큼(초) 받지 못하면 고장으로 알린다
+function totalsLine(t) {
+  const part = (label, x) => `${label} ${x.closed ? `<b class="${x.net >= 0 ? "up" : "down"}">${signed(x.net)}</b> (${x.closed}번)` : "거래 없음"}`;
+  return `<p class="small sub num">${part("이번 주", t.week)} · ${part("이번 달", t.month)} · 지금까지 수수료·세금으로 나간 돈 ${won(t.costs_total)}. 모두 연습이고, 수수료·세금을 뺀 값이에요.</p>`;
+}
 function viewHome() {
   const s = status, running = s.watch.state === "running";
   let title, sub, cta = "";
@@ -530,6 +536,9 @@ function viewHome() {
   } else if (running && s.holiday) {
     title = "오늘은 장이 쉬는 날이에요";
     sub = "다음 거래일에 장이 열리면 다시 지켜봅니다. 켜 둔 채로 두면 돼요.";
+  } else if (running && s.in_session && s.quote_age != null && s.quote_age > STALE_QUOTE) {
+    title = "가격을 받지 못하고 있어요";
+    sub = `마지막으로 가격을 확인한 지 ${Math.round(s.quote_age)}초가 지났어요. 연결이 돌아오면 다시 지켜봅니다. 그동안에는 들고 있는 연습 매매의 손절도 보지 못해요. 인터넷 연결을 확인해 주세요.`;
   } else if (running && s.in_session && s.guard.halted) {
     title = "지금은 새로 사지 않아요";
     sub = `${s.guard.text}. 들고 있는 연습 매매는 규칙대로 팝니다. 따로 하실 일은 없어요.`;
@@ -576,7 +585,9 @@ ${tracker(p)}
 <div style="flex:1 1 360px;min-width:0;display:flex;flex-direction:column;gap:12px"><div><h1>${title}</h1><p class="sub">${esc(sub)}</p></div>${slow}${cta ? `<div class="btns">${cta}</div>` : ""}</div>
 <div class="stats num"><div class="stat"><div>지켜보는 종목</div><div>${s.counts.symbols}개</div></div>
 <div class="stat"><div>오늘 온 신호</div><div>${s.counts.signals_today}번</div></div>
-<div class="stat"><div>진행 중인 매매</div><div>${s.counts.open}건</div></div></div></section>
+<div class="stat"><div>진행 중인 매매</div><div>${s.counts.open}건</div></div>
+${running && s.in_session && s.quote_age != null ? `<div class="stat"><div>가격 확인</div><div>${s.quote_age < 1.5 ? "방금" : `${Math.round(s.quote_age)}초 전`}</div></div>` : ""}</div>
+<div style="flex:1 1 100%">${totalsLine(s.totals)}</div></section>
 <section class="card"><div class="between"><h2>실전까지 5단계 중 ${cur ? cur.n : 5}단계</h2>
 <span class="small sub">앞 단계를 통과해야 다음이 열려요</span></div><ol class="steps">${steps}</ol></section>
 <div class="row"><section class="card w3"><h2>지금 진행 중인 연습 매매</h2>${pos}${guardLine}</section>
@@ -652,13 +663,19 @@ ${t.result === "LOSS" && t.exit_price < t.sl ? `<p class="note small">손절가�
 <h1 style="margin-top:6px">${esc(d.name)} · ${t.open ? "연습으로 샀어요" : "연습 매매 결과"}</h1>
 <p class="sub num">${esc(d.detected_at.slice(0, 10))} ${hm(t.entry_time)} · 급하게 빠졌다가 다시 오르기 시작해서</p></div>${head}</div>
 ${result}
-<div class="row"><section class="card w3"><h2>무슨 일이 있었나요</h2>${chart(d)}${reasons}</section>
+<div class="row"><section class="card w3"><h2>무슨 일이 있었나요</h2>${chart(d)}${reasons}
+<p class="note num"><b>이 규칙의 지금까지 결과.</b> ${d.track.enough ? `같은 규칙으로 한 연습 ${d.track.n}번 중 ${d.track.wins}번이 이익, ${d.track.losses}번이 손실로 끝났어요 (수수료·세금 뺀 뒤).` : `같은 규칙으로 끝난 연습이 ${d.track.n}번뿐이라 아직 판단하기 일러요 (${d.track.need}번부터 알려 드려요).`} 위의 이유는 "왜 샀는지"이지 "오를 것"이라는 뜻이 아니에요.</p>
+<p class="small sub"><b>이 규칙이 잘 틀리는 때.</b> 시장 전체가 계속 내리는 날에는 잠깐 오르다 다시 빠지는 일이 잦아요. 나쁜 소식이 나온 종목도 반등 없이 더 내릴 수 있습니다.</p></section>
 <div class="w2" style="display:flex;flex-direction:column;gap:24px">
 <section class="card"><h2>언제 파나요</h2><p class="small sub num">셋 중 먼저 일어나는 일에 따라 자동으로 팝니다. ${price(t.entry_price)}원 × ${t.qty}주(${won(t.entry_price * t.qty)}) 기준이에요.</p>
 <div class="pill win num"><span><b>${price(t.tp)}원까지 오르면</b><br><span class="small sub">목표가</span></span><strong class="up">약 ${signed(p.win.net)}</strong></div>
 <div class="pill loss num"><span><b>${price(t.sl)}원까지 내리면</b><br><span class="small sub">손절가 · 더 큰 손실을 막으려고 여기서 팔아요</span></span><strong class="down">약 ${signed(p.loss.net)}</strong></div>
 <div class="pill flat num"><span><b>${d.max_hold_minutes}분 안에 둘 다 아니면</b><br><span class="small sub">오래 들고 있지 않아요</span></span><strong>그때 가격에</strong></div></section>
-<section class="card"><h2>수수료와 세금</h2><p class="small sub">가격이 그대로여도 사고팔면 약 ${won(-p.flat.net)}이 나갑니다. 위 금액은 이걸 뺀 값이에요.</p></section></div></div>
+<section class="card"><h2>수수료와 세금</h2><p class="small sub">가격이 그대로여도 사고팔면 약 ${won(-p.flat.net)}이 나갑니다. 위 금액은 이걸 뺀 값이에요.</p></section>
+<section class="card"><h2>손절이 약속대로 안 될 수 있는 때</h2><ul class="tips small sub">
+<li><b>프로그램이나 컴퓨터가 꺼져 있을 때.</b> 가격을 보지 못해서 손절가에 닿아도 팔지 못해요. 다시 켜면 지난 가격 기록으로 결과를 불리한 쪽으로 계산합니다.</li>
+<li><b>가격이 한 번에 크게 내릴 때.</b> 손절가를 건너뛰어 더 낮은 가격에 팔릴 수 있어요.</li>
+<li><b>거래가 잠시 멈췄을 때.</b> 멈춘 동안에는 팔 수 없고, 다시 열릴 때의 가격에 팔립니다.</li></ul></section></div></div>
 <p class="note teal">연습이라서 실제 주문은 나가지 않았어요. 계좌의 돈은 그대로입니다.</p>`;
 }
 
@@ -762,7 +779,8 @@ async function viewHistory() {
 <section class="card"><div class="stats num"><div class="stat"><div>끝난 연습 매매</div><div>${s.closed}번</div></div>
 <div class="stat"><div>목표가에 팔림</div><div>${s.wins}번</div></div><div class="stat"><div>손절</div><div>${s.losses}번</div></div>
 <div class="stat"><div>시간 종료</div><div>${s.timeouts}번</div></div>
-<div class="stat"><div>합계 (수수료·세금 뺀 뒤)</div><div class="${s.closed ? cls : ""}">${s.closed ? signed(s.net_total) : "—"}</div></div></div>
+<div class="stat"><div>합계 (수수료·세금 뺀 뒤)</div><div class="${s.closed ? cls : ""}">${s.closed ? signed(s.net_total) : "—"}</div></div>
+<div class="stat"><div>수수료·세금으로 나간 돈</div><div>${s.closed ? won(s.costs_total) : "—"}</div></div></div>
 <div class="between" style="font-size:15px"><span class="num">지금 규칙으로 <b>${NEED}번 중 ${n}번</b> 쌓였어요 · 거래한 날 ${h.paper.days}일 / ${h.paper.need_days}일</span>
 ${paperChip(h.paper)}</div>
 <div class="meter" role="img" aria-label="필요한 ${NEED}번 중 ${n}번의 연습 매매가 끝났습니다"><div style="width:${n / NEED * 100}%"></div></div>

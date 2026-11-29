@@ -100,6 +100,7 @@ def build_status(app: UiApp, remote: bool = False,
         signals_today = len(todays)
         closed_today = [t for t in todays if "amounts" in t]
         guard = service.guard_summary(cfg, app.guard_usage(conn, cfg))
+        totals = service.period_totals(conn, cfg, now.date())
     finally:
         conn.close()
     auth = state.get("auth") or {}
@@ -113,6 +114,7 @@ def build_status(app: UiApp, remote: bool = False,
         "demo": app.demo, "mode": "paper", "now": now.isoformat(timespec="seconds"),
         "in_session": app.in_session(), "has_keys": has_keys(), "connected": bool(auth.get("ok")),
         "holiday": app.holiday(), "guard": guard, "throttled": app.throttled(),
+        "quote_age": app.quote_age(), "totals": totals,
         "watch": watching,
         "counts": {"symbols": n_symbols, "signals_today": signals_today, "open": len(positions)},
         "positions": positions,

@@ -623,3 +623,26 @@ def test_rate_limiter_slows_itself_after_a_429_and_recovers_slowly(monkeypatch):
         clock.t += lim.RECOVER_SECONDS + 1
         lim.acquire()
     assert lim.state()["rate"] == 8         # 설정값보다 올라가지는 않는다
+
+
+def test_loop_reports_the_end_of_the_session_once_and_the_last_quote_time(env):
+    """장이 끝나면 하루에 한 번 알린다 (하루 정리 알림에 쓴다)."""
+    import threading
+
+    clock, _server, client, conn = env
+    sc = _scanner(client, conn, clock)
+    assert sc.last_quote_at is None
+    close = datetime.combine(BOUNDARY.date(), sc.session.close, tzinfo=KST)
+    clock.set(close - timedelta(seconds=0.6))
+    events, stop = [], threading.Event()
+    threading.Timer(1.6, stop.set).start()
+    sc.run(stop, 0.05, lambda kind, obj: events.append((kind, obj)), warm_lead_seconds=0)
+    assert [e for e in events if e[0] == "close"] == [("close", BOUNDARY.date())]
+    assert close - timedelta(seconds=1) < sc.last_quote_at < close      # 마지막 가격 확인 시각
+    # 장이 끝난 뒤에 켠 경우에는 알리지 않는다 (오늘 지켜본 것이 없다)
+    events.clear()
+    stop = threading.Event()
+    threading.Timer(0.4, stop.set).start()
+    sc.run(stop, 0.05, lambda kind, obj: events.append((kind, obj)), warm_lead_seconds=0)
+    sc.close()
+    assert events == []

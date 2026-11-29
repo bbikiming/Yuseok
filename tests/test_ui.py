@@ -946,7 +946,8 @@ def test_history_and_signal_detail(served):
     seed_trade(app)
     status, hist = api.get("/api/history")
     assert status == 200 and hist["summary"] == {
-        "invalid": 0, "closed": 1, "wins": 0, "losses": 1, "timeouts": 0, "net_total": -2481}
+        "invalid": 0, "closed": 1, "wins": 0, "losses": 1, "timeouts": 0, "net_total": -2481,
+        "costs_total": 681}                              # 수수료 89 + 거래세 592
     trade = hist["trades"][0]
     assert trade["name"] == "삼성전자" and trade["qty"] == 3 and trade["stale"] is False
     assert trade["result_text"] == "손절로 팔았어요"
@@ -959,7 +960,54 @@ def test_history_and_signal_detail(served):
     # 손절가 98,800 이지만 한 칸 낮은 98,700 에 팔린다고 본 금액이 계획에 적힌다
     assert detail["plan"]["sl_fill"] == 98_700 and detail["plan"]["loss"]["net"] == -2481
     assert detail["plan"]["win"]["net"] > 0 > detail["plan"]["flat"]["net"]
+    # 이유 옆에 실제 빈도를 함께 보여 준다. 30번이 안 되면 "판단하기 이르다"고 한다
+    assert detail["track"] == {"n": 1, "wins": 0, "losses": 1, "enough": False, "need": 30}
     assert api.get("/api/signal?id=none")[0] == 404
+
+
+def test_rule_track_counts_only_trades_made_with_the_same_rules(served):
+    app, _api = served
+    for i in range(31):
+        seed_trade(app, signal_id=f"s{i}", entry_at=datetime(2026, 11, 2, 10, 0, tzinfo=KST)
+                   + timedelta(days=i // 4, minutes=20 * (i % 4)))
+    conn = app.db()
+    conn.execute("update paper_trades set config_hash = 'aaa'")
+    conn.execute("update paper_trades set pnl_rate = 0.0067, result = 'WIN' "
+                 "where signal_id in ('s0', 's1', 's2')")
+    conn.execute("update paper_trades set config_hash = 'bbb' where signal_id = 's30'")
+    conn.execute("update paper_trades set result = 'INVALID', pnl_rate = null "
+                 "where signal_id = 's29'")
+    conn.commit()
+    assert service.rule_track(conn, "s5") == {"n": 29, "wins": 3, "losses": 26, "enough": False,
+                                              "need": 30}
+    assert service.rule_track(conn, "s30")["n"] == 1              # 다른 규칙의 거래는 섞지 않는다
+    assert service.rule_track(conn, "nope")["n"] == 0
+    conn.execute("update paper_trades set config_hash = 'aaa' where signal_id = 's30'")
+    assert service.rule_track(conn, "s5")["enough"] is True
+    conn.close()
+
+
+def test_home_totals_use_week_and_month_and_show_costs(served):
+    app, api = served
+    seed_trade(app, signal_id="mon", entry_at=datetime(2026, 11, 23, 10, 0, tzinfo=KST))
+    seed_trade(app, signal_id="early", entry_at=datetime(2026, 11, 5, 10, 0, tzinfo=KST))
+    seed_trade(app, signal_id="oct", entry_at=datetime(2026, 10, 30, 10, 0, tzinfo=KST))
+    conn = app.db()
+    totals = service.period_totals(conn, AppConfig.load(), date(2026, 11, 26))    # 목요일
+    assert totals["week"] == {"closed": 1, "net": -2481}
+    assert totals["month"] == {"closed": 2, "net": -4962}
+    assert totals["costs_total"] == 3 * 681
+    # 하루 정리 알림: 거래가 있던 날과 없던 날
+    title, body = service.day_summary_notice(conn, AppConfig.load(), date(2026, 11, 23))
+    assert title == "[조치 불필요] 오늘 연습 정리"
+    assert "연습 매매 1번 (목표가 0번 · 손절 1번 · 그 밖 0번)" in body and "−2,481원" in body
+    assert "실제 주문은 나가지 않았어요" in body
+    title, body = service.day_summary_notice(conn, AppConfig.load(), date(2026, 11, 24), True)
+    assert title.endswith("(데모)") and "신호가 없어서" in body
+    conn.close()
+    status = api.get("/api/status")[1]
+    assert status["quote_age"] is None and set(status["totals"]) == {"week", "month",
+                                                                     "costs_total"}
     assert api.get("/api/signal")[0] == 404
 
 
