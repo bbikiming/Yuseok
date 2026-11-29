@@ -17,7 +17,7 @@ from .. import favorites
 from .. import notify as notify_mod
 from ..api.client import TossApiError, TossClient
 from ..api.endpoints import Account, MarketData, MarketInfo, StockInfo
-from ..backtest import engine, runner
+from ..backtest import engine, verdict
 from ..bars import from_api
 from ..collect.backfill import backfill_many
 from ..config import AppConfig, Credentials, credentials_present
@@ -503,34 +503,8 @@ class UiApp:
 
 
 def run_verdict(conn, cfg: AppConfig) -> dict[str, Any]:
-    """지난 기록으로 시험해 통과 / 통과 못 함 / 판정 보류를 정한다."""
-    data, costs, groups = runner.load_data(conn, cfg.strategy.get("costs"))
-    days = len(runner.all_days(data)) if data else 0
-    if days < service.NEED_DAYS:
-        return {"verdict": "hold", "days": days, "groups": {},
-                "reasons": [f"기록이 {days}일치뿐이에요. {service.NEED_DAYS}일치 이상 필요해요."]}
-    res = runner.run_grid(
-        data, costs, groups,
-        DetectorParams.from_config(cfg.strategy),
-        engine.ExitParams.from_config(cfg.strategy),
-        engine.SessionParams.from_config(cfg.strategy),
-        engine.LimitParams.from_config(cfg.risk, cfg.strategy),
-        cfg.strategy.get("backtest"),
-    )
-    out_groups: dict[str, Any] = {}
-    for name, g in res["groups"].items():
-        best = g["best"]
-        oos = best["out_of_sample"] if best else None
-        out_groups[name] = {
-            "passed": bool(g["passed"]), "reasons": g["reasons"],
-            "trades": oos["n"] if oos else 0,
-            "expectancy": oos["expectancy"] if oos else None,
-            "positive_rate": oos["positive_rate"] if oos else None,
-            "symbols": len(g["symbols"]), "test_days": g["test_days"],
-        }
-    passed = any(g["passed"] for g in out_groups.values())
-    return {"verdict": "pass" if passed else "fail", "days": days, "groups": out_groups,
-            "reasons": [] if passed else ["수수료·세금을 빼면 남지 않았거나, 거래 수가 모자라요."]}
+    """지난 기록으로 시험해 통과 / 통과 못 함 / 판정 보류를 정한다 (backtest.verdict)."""
+    return verdict.evaluate(conn, cfg.strategy, cfg.risk, service.NEED_DAYS)
 
 
 def has_keys() -> bool:

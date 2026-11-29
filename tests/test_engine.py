@@ -126,3 +126,49 @@ def test_day_signals_lists_only_bars_where_the_rule_fires():
     assert found[0][0] == 35 and all(i >= 35 for i, _sig in found)
     assert len(engine.simulate_day("KR:T", bars, DET, EX, SES, COST)) == 1
     assert engine.day_signals(bars[:1], DET) == []
+
+
+# ---- 판정 강화 -----------------------------------------------------------------
+def test_confidence_interval_resamples_whole_days_when_days_are_known():
+    # 하루에 10건씩 같은 방향으로 몰린 거래: 건별로 보면 확실해 보이지만, 날짜로는 3일뿐이다
+    nets = [0.004] * 20 + [-0.003] * 10
+    days = ["d1"] * 10 + ["d2"] * 10 + ["d3"] * 10
+    naive = metrics.summarize(nets)
+    by_day = metrics.summarize(nets, days=days)
+    assert naive["expectancy"] == pytest.approx(by_day["expectancy"])
+    assert naive["ci_low"] > 0 and by_day["ci_low"] < 0          # 날짜 단위로는 통과하지 못한다
+    assert by_day["days"] == 3 and by_day["worst_day"] == pytest.approx(-0.03)
+    assert metrics.passes(by_day, 20)[0] is False
+    assert metrics.passes(naive, 20, min_days=5)[1] == ["거래일 수 부족(0<5)"]
+    # 거래일이 하나뿐이면 흔들림을 잴 수 없다: 통과시키지 않는다
+    one = metrics.summarize([0.004] * 60, days=["d1"] * 60)
+    assert one["ci_low"] == float("-inf") and metrics.passes(one, 20)[0] is False
+    # 유의수준을 낮추면(여러 번 본 경우) 하한이 더 내려간다
+    spread = [0.004, -0.002, 0.003, 0.001, -0.001, 0.005] * 10
+    dd = [f"d{k % 12}" for k in range(60)]
+    wide = metrics.summarize(spread, days=dd, alpha=0.02)["ci_low"]
+    assert wide < metrics.summarize(spread, days=dd, alpha=0.10)["ci_low"]
+
+
+def test_verdict_rule_rarely_passes_a_strategy_with_no_edge():
+    """평균이 0인 거래를 넣으면 통과하는 비율이 5% 안팎이어야 한다 (잘못 통과시키지 않는다)."""
+    import random
+
+    rng = random.Random(3)
+    passed = 0
+    for seed in range(300):
+        nets = [rng.gauss(0.0, 0.006) for _ in range(60)]
+        days = [f"d{k // 3}" for k in range(60)]                  # 20일, 하루 3건
+        lo, _hi = metrics.bootstrap_mean_ci(nets, n_boot=400, groups=days, seed=seed)
+        mean = sum(nets) / len(nets)
+        passed += mean > 0 and lo > 0
+    assert passed / 300 <= 0.09
+
+
+def test_strict_fill_requires_price_to_trade_through_the_target():
+    bars = day_with_outcome(DAY, "win")                           # 고가 100,400 / 목표가 100,300
+    assert _one("win").result == "WIN"
+    strict = engine.ExitParams(tp_through_ticks=1)                # 100,400 이상이어야 체결
+    assert engine.simulate_day("KR:T", bars, DET, strict, SES, COST)[0].result == "WIN"
+    stricter = engine.ExitParams(tp_through_ticks=2)              # 100,500: 닿지 못했다
+    assert engine.simulate_day("KR:T", bars, DET, stricter, SES, COST)[0].result != "WIN"

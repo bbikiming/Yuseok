@@ -591,8 +591,15 @@ def backtest(
             typer.echo(f"  {_fmt_metrics(g['metrics'])}")
             _save("single", f"all:{group}", res["combo"], g["metrics"], g["trades"])
     else:
+        from .backtest import verdict as verdict_mod
+
         bt_cfg = cfg.strategy.get("backtest")
-        res = runner.run_grid(data, costs, groups, det, ex, session, limits, bt_cfg)
+        # 같은 검증 구간을 여러 규칙으로 볼수록 기준을 높인다 (화면의 "과거로 시험"과 같은 기록).
+        looks = verdict_mod.register_looks(
+            conn, data, groups, bt_cfg,
+            verdict_mod.rules_hash(det, ex, session, limits, costs_cfg, bt_cfg))
+        res = runner.run_grid(data, costs, groups, det, ex, session, limits, bt_cfg,
+                              {g: v["alpha"] for g, v in looks.items()})
         if not res["market_filter_available"]:
             typer.echo("  참고: 지수 대용 종목의 1분봉이 없어 장세 필터 조합은 건너뜁니다.")
         typer.echo(f"가설 조합 {res['n_combos']}개")
@@ -611,11 +618,20 @@ def backtest(
                 typer.echo(f"  표본 외: {_fmt_metrics(best['out_of_sample'])}")
                 _save("grid", f"out_of_sample:{group}", best["combo"],
                       best["out_of_sample"], best["trades"])
+                st = g["stress"]
+                near = "없음" if st["siblings"] is None else f"{st['siblings']:+.3%}"
+                typer.echo(f"  불리하게 가정: 비용 +0.05%p {st['cost']:+.3%} / "
+                           f"목표가 한 칸 통과 {st['strict_fill']:+.3%} / 이웃 조합 중앙값 {near}")
+            seen = looks.get(group, {}).get("looks", 1)
+            if seen > 1:
+                typer.echo(f"  이 검증 구간을 {seen}가지 규칙으로 봤다 → 신뢰구간을 "
+                           f"{1 - looks[group]['alpha']:.1%} 로 넓혀 판정")
             verdict = "통과" if g["passed"] else "미통과"
             why = "" if g["passed"] else f" — {'; '.join(g['reasons'])}"
             typer.echo(f"  판정: {verdict}{why}")
         typer.echo(
-            "\n통과 = 표본 외 기대값과 신뢰구간 하한이 모두 양수. "
+            "\n통과 = 표본 외 기대값과 거래일 단위 신뢰구간 하한이 양수이고, 비용이 0.05%p 더 "
+            "들거나 목표가를 한 칸 지나쳐야 팔린다고 봐도 남으며, 이웃 조합들도 남는 것. "
             "미통과면 실거래로 가지 않는다 (docs/PROFIT_PLAN.md)."
         )
     conn.close()

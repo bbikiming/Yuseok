@@ -109,9 +109,11 @@ def _run_combo(
                       mfilter if combo["market_filter"] else None, days, cache)
 
 
-def _summ(trades: list[engine.Trade]) -> dict[str, Any]:
+def _summ(trades: list[engine.Trade], alpha: float = 0.10) -> dict[str, Any]:
+    """거래 목록의 요약. 신뢰구간은 거래일을 통째로 다시 뽑아 계산한다."""
     trades = sorted(trades, key=lambda t: t.entry_time)
-    return metrics.summarize([t.net_rate for t in trades], [t.result for t in trades])
+    return metrics.summarize([t.net_rate for t in trades], [t.result for t in trades],
+                             days=[t.entry_time[:10] for t in trades], alpha=alpha)
 
 
 def base_combo(det: DetectorParams, ex: engine.ExitParams,
@@ -142,12 +144,39 @@ def run_single(
     return out
 
 
+STRESS_COST = 0.0005        # 왕복 비용이 이만큼 더 들어도 남아야 통과 (비용 가정의 오차 여유)
+
+
+def sibling_median(rows: list[dict[str, Any]], best: dict[str, Any]) -> float | None:
+    """1등 조합과 한 가지만 다른 조합들의 표본 내 기대값 중앙값.
+
+    1등만 좋고 이웃들은 나쁘면, 그 조합이 좋았던 것이 우연일 가능성이 높다.
+    """
+    keys = list(best)
+    near = sorted(
+        r["in_sample"]["expectancy"] for r in rows
+        if r["in_sample"]["n"] > 0 and sum(r["combo"][k] != best[k] for k in keys) == 1
+    )
+    if not near:
+        return None
+    mid = len(near) // 2
+    return near[mid] if len(near) % 2 else (near[mid - 1] + near[mid]) / 2
+
+
 def run_grid(
     data: Data, costs: dict[str, CostModel], groups: dict[str, str],
     det: DetectorParams, ex: engine.ExitParams, session: engine.SessionParams,
     limits: engine.LimitParams, bt_cfg: dict[str, Any] | None,
+    alphas: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """가설 그리드를 표본 내에서 돌리고, 가장 좋은 조합만 표본 외에서 검증한다."""
+    """가설 그리드를 표본 내에서 돌리고, 가장 좋은 조합만 표본 외에서 검증한다.
+
+    통과하려면 표본 외에서 (1) 거래 수가 충분하고 (2) 기대값과 거래일 단위 신뢰구간 하한이
+    양수이며, 가정을 불리하게 바꿔도 남아야 한다: (3) 왕복 비용이 0.05%p 더 들 때,
+    (4) 목표가를 한 칸 지나쳐야 팔린다고 볼 때. 그리고 (5) 1등과 한 가지만 다른 조합들도
+    표본 내에서 대체로 남아야 한다.
+    alphas: 종목군별 유의수준. 같은 검증 구간을 여러 번 봤으면 작게 준다 (verdict.py).
+    """
     bt_cfg = bt_cfg or {}
     train_ratio = float(bt_cfg.get("train_ratio", 0.7))
     min_in = int(bt_cfg.get("min_trades_in_sample", 30))
@@ -179,14 +208,27 @@ def run_grid(
         if best is not None:
             oos_trades = _run_combo(sub, costs, best["combo"], det, ex, session, limits,
                                     mfilter, test, cache)
-            oos = _summ(oos_trades)
-            ok, reasons = metrics.passes(oos, min_out)
+            alpha = (alphas or {}).get(group, 0.10)
+            oos = _summ(oos_trades, alpha)
+            _ok, reasons = metrics.passes(oos, min_out)
             if best["in_sample"]["expectancy"] <= 0:
-                ok = False
                 reasons.insert(0, "표본 내에서도 기대값이 양수인 조합 없음")
+            strict = _summ(_run_combo(sub, costs, best["combo"], det,
+                                      replace(ex, tp_through_ticks=1), session, limits,
+                                      mfilter, test, cache))
+            near = sibling_median(rows, best["combo"])
+            stress = {"cost": oos["expectancy"] - STRESS_COST if oos["n"] else 0.0,
+                      "strict_fill": strict["expectancy"], "siblings": near}
+            if oos["n"] and stress["cost"] <= 0:
+                reasons.append("비용이 조금만 더 들어도 남지 않음")
+            if oos["n"] and stress["strict_fill"] <= 0:
+                reasons.append("목표가를 한 칸 지나쳐야 팔린다고 보면 남지 않음")
+            if near is not None and near <= 0:
+                reasons.append("비슷한 설정들에서는 남지 않음")
             result.update({"best": {"combo": best["combo"], "in_sample": best["in_sample"],
                                     "out_of_sample": oos, "trades": oos_trades},
-                           "passed": ok, "reasons": reasons})
+                           "passed": not reasons, "reasons": reasons,
+                           "alpha": alpha, "stress": stress})
         out["groups"][group] = result
     return out
 

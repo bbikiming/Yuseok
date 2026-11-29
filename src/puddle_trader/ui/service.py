@@ -16,6 +16,8 @@ from ..config import AppConfig, pending_overrides
 from ..costs import CostModel, ceil_to_tick, floor_to_tick
 from ..db import repository as repo
 
+SHADOW_MIN_SIGNALS = 30  # 그림자 기록의 참고 하한을 보여 주기 시작하는 신호 수
+SHADOW_MIN_DAYS = 10     # ... 와 거래일 수
 NEED_DAYS = 20          # 과거로 시험에 필요한 최소 거래일
 NEED_PAPER_TRADES = 50  # 실전 단계가 열리려면 필요한 연습 매매 수
 REF_PRICE = 100_000.0   # "한 번 거래하면 얼마" 예시의 기준 주가
@@ -297,7 +299,7 @@ def shadow_stats(conn: sqlite3.Connection, cfg: AppConfig) -> dict[str, Any]:
     ex = engine.ExitParams.from_config(cfg.strategy)
     mine = (round(ex.take_profit_rate, 6), round(ex.stop_loss_rate, 6))
     amount = order_amount(cfg)
-    by_variant: dict[tuple[float, float], list[float]] = {}
+    by_variant: dict[tuple[float, float], list[tuple[float, str]]] = {}
     signals, filtered, waiting, days = set(), set(), set(), set()
     for r in rows:
         if r["reason"] in RULE_FILTERED:
@@ -311,13 +313,19 @@ def shadow_stats(conn: sqlite3.Connection, cfg: AppConfig) -> dict[str, Any]:
         signals.add(r["signal_id"])
         days.add(r["day"])
         key = (round(r["tp_rate"], 6), round(r["sl_rate"], 6))
-        by_variant.setdefault(key, []).append(float(r["pnl_rate"]))
+        by_variant.setdefault(key, []).append((float(r["pnl_rate"]), r["day"]))
     variants = []
-    for (tp, sl), nets in sorted(by_variant.items(), key=lambda kv: (kv[0] != mine, kv[0])):
+    for (tp, sl), items in sorted(by_variant.items(), key=lambda kv: (kv[0] != mine, kv[0])):
+        nets = [n for n, _ in items]
         wins = sum(1 for n in nets if n > 0)
+        # 참고용: 운이 나빴을 때의 한 번 평균 (거래일 단위 신뢰구간 하한).
+        # 표본이 적으면 내지 않는다.
+        low = None
+        if len(nets) >= SHADOW_MIN_SIGNALS and len({d for _, d in items}) >= SHADOW_MIN_DAYS:
+            low = round(metrics.bootstrap_mean_ci(nets, groups=[d for _, d in items])[0] * amount)
         variants.append({"tp_rate": tp, "sl_rate": sl, "current": (tp, sl) == mine,
                          "n": len(nets), "wins": wins,
-                         "avg_net": round(sum(nets) / len(nets) * amount)})
+                         "avg_net": round(sum(nets) / len(nets) * amount), "low_net": low})
     return {"signals": len(signals), "days": len(days), "waiting": len(waiting),
             "filtered": len(filtered), "variants": variants,
             "enabled": bool(engine.shadow_variants(cfg.strategy))}

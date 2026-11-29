@@ -30,6 +30,9 @@ class ExitParams:
     #   mid   = 다음 봉 시가·종가의 중간 (평균 30초쯤 늦게 체결)
     #   worst = 다음 봉 고가 (1분 안에서 가장 불리하게 체결)
     entry_model: str = "open"
+    # 목표가 체결 가정: 고가가 목표가를 이만큼(호가 칸) 지나쳐야 팔린 것으로 본다.
+    # 0 = 닿기만 하면 체결(낙관적). 1 로 두고도 남는지를 판정에서 따로 확인한다.
+    tp_through_ticks: int = 0
 
     @classmethod
     def from_config(cls, strategy_cfg: dict[str, Any] | None) -> ExitParams:
@@ -165,6 +168,39 @@ def shadow_variants(strategy_cfg: dict[str, Any] | None) -> list[tuple[float, fl
     return out
 
 
+def apply_combo(strategy_cfg: dict[str, Any] | None, combo: dict[str, Any]) -> dict[str, Any]:
+    """그리드의 조합 하나를 설정에 적용한 새 strategy 설정 (원본은 건드리지 않는다).
+
+    과거로 시험이 통과시킨 조합과, 연습 매매가 실제로 쓰는 설정이 같은지를 지문으로
+    비교할 때와, 그 조합으로 연습하도록 설정을 바꿀 때 쓴다.
+    """
+    cfg = dict(strategy_cfg or {})
+    cfg["exit"] = dict(cfg.get("exit") or {},
+                       take_profit_2_rate=float(combo["take_profit_rate"]),
+                       stop_loss_rate=float(combo["stop_loss_rate"]))
+    cfg["puddle"] = dict(cfg.get("puddle") or {},
+                         min_drop_rate=float(combo["min_drop_rate"]),
+                         max_drop_rate=float(combo["max_drop_rate"]))
+    cfg["session"] = dict(cfg.get("session") or {},
+                          skip_open_minutes=int(combo["skip_open_minutes"]))
+    guard = dict(cfg.get("market_guard") or {}, enabled=bool(combo["market_filter"]))
+    guard.setdefault("proxy", (cfg.get("backtest") or {}).get("market_proxy"))
+    cfg["market_guard"] = guard
+    return cfg
+
+
+def combo_patch(combo: dict[str, Any]) -> dict[str, Any]:
+    """apply_combo 와 같은 변경을 local.yaml 에 쓸 patch 로."""
+    return {"strategy": {
+        "exit": {"take_profit_2_rate": float(combo["take_profit_rate"]),
+                 "stop_loss_rate": float(combo["stop_loss_rate"])},
+        "puddle": {"min_drop_rate": float(combo["min_drop_rate"]),
+                   "max_drop_rate": float(combo["max_drop_rate"])},
+        "session": {"skip_open_minutes": int(combo["skip_open_minutes"])},
+        "market_guard": {"enabled": bool(combo["market_filter"])},
+    }}
+
+
 def config_fingerprint(strategy_cfg: dict[str, Any] | None,
                        risk_cfg: dict[str, Any] | None) -> str:
     """지금 설정 파일 그대로의 지문. 연습 매매가 어떤 설정으로 한 것인지 가리는 데 쓴다."""
@@ -274,6 +310,7 @@ def simulate_day(
         tp = ceil_to_tick(entry_price * (1 + ex.take_profit_rate), cost.security_type)
         sl = floor_to_tick(entry_price * (1 + ex.stop_loss_rate), cost.security_type)
         deadline = nxt.ts + timedelta(minutes=ex.max_hold_minutes)
+        tp_extra = ex.tp_through_ticks * cost.tick(tp) if ex.tp_through_ticks else 0.0
 
         j = i + 1
         while True:
@@ -281,7 +318,7 @@ def simulate_day(
             last = j == len(bars) - 1
             if b.low <= sl:
                 exit_price, result = cost.sell_fill(min(b.open, sl)), "LOSS"
-            elif b.high >= tp:
+            elif b.high >= tp + tp_extra:
                 exit_price, result = tp, "WIN"
             elif last or b.ts + timedelta(minutes=1) >= deadline:
                 exit_price = cost.sell_fill(b.close)

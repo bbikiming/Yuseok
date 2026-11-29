@@ -699,14 +699,17 @@ async function viewBacktest() {
   else if (r.verdict === "hold") { chip = `<span class="chip">판정 보류</span>`; title = "아직 판단할 수 없어요";
     text = "이 규칙이 과거에 통했는지 보려면 지난 가격 기록이 더 필요해요. 기록이 적으면 운이 좋았던 며칠만 보고 착각하기 쉽습니다."; }
   else if (r.verdict === "pass") { chip = `<span class="chip pass">통과</span>`; title = "지난 기록에서는 통했어요";
-    text = "수수료와 세금을 빼고도 평균적으로 남았습니다. 그래도 과거가 미래를 보장하지는 않아서, 다음은 연습 매매로 확인해요."; }
+    text = "수수료와 세금을 빼고도 평균적으로 남았습니다. 다만 과거에 통과한 규칙도 실제로는 성과가 절반쯤으로 줄어드는 일이 흔해요. 그래서 다음은 연습 매매로 확인합니다."; }
   else { chip = `<span class="chip fail">통과 못 함</span>`; title = "지난 기록에서는 통하지 않았어요";
     text = "평균적으로 잃었거나, 번 것이 운일 수 있어요. 이 상태로는 실제 돈으로 넘어가지 않습니다."; }
   const groups = r && r.groups ? Object.entries(r.groups).map(([k, g]) => {
     const per = g.expectancy == null ? "" : ` · 한 번에 평균 ${signed(g.expectancy * eco.order_amount)}`;
+    const wins = g.positive_rate == null || !g.trades ? "" : ` (100번 중 ${Math.round(g.positive_rate * 100)}번 이익)`;
+    const worst = g.worst_day == null || !g.trades ? "" : ` · 가장 나빴던 하루 ${signed(g.worst_day * eco.order_amount)}`;
     return `<li><span class="item"><b>${k === "ETF" ? "ETF" : "일반 주식"}</b>
-<span class="small sub num">종목 ${g.symbols}개 · 검증 구간 ${g.test_days}일 · 거래 ${g.trades}번${per}</span>
-${g.passed ? "" : `<span class="small sub">${esc((g.reasons || []).join(" / "))}</span>`}</span>
+<span class="small sub num">종목 ${g.symbols}개 · 확인 구간 ${g.test_days}일 · 거래 ${g.trades}번${wins}${per}${worst}</span>
+${g.passed ? "" : `<span class="small sub">${esc((g.reasons || []).join(" · "))}</span>`}
+${g.looks > 1 ? `<span class="small sub num">이 확인 구간을 ${g.looks}가지 규칙으로 봤어요. 여러 번 볼수록 우연히 통과하기 쉬워서, 본 만큼 기준을 높였습니다.</span>` : ""}</span>
 <span class="chip ${g.passed ? "pass" : "fail"}">${g.passed ? "통과" : "통과 못 함"}</span></li>`;
   }).join("") : "";
   const kind = (k, label, extra) => `<div style="display:flex;flex-direction:column;gap:10px">
@@ -721,7 +724,7 @@ ${dots(eco.kinds[k].need_of_10)}<b>10번 중 ${eco.kinds[k].need_of_10}번은 �
 <button class="btn ${c.days >= c.need ? "primary" : ""}" data-act="backtest" ${busy ? "disabled" : ""}>${c.days < c.need ? "지금 기록으로 미리 보기" : "시험 시작"}</button></div>
 ${!b.has_keys && !b.demo ? `<p class="small sub">기록을 받으려면 먼저 <a href="#/settings">토스증권과 연결</a>해 주세요.</p>` : ""}${msg}</section>
 ${groups ? `<section class="card"><h2>종목 종류별 결과</h2><ul class="list">${groups}</ul>
-<p class="small sub">기록의 앞 70%로 규칙을 고르고, 나머지 30%(검증 구간)로 확인한 결과예요.</p></section>` : ""}
+<p class="small sub">기록의 앞 70%로 규칙을 고르고, 나머지 30%(확인 구간)로 확인한 결과예요. 통과하려면 확인 구간에서 수수료·세금을 빼고 남아야 하고, 그것이 며칠의 운이 아니어야 하며, 비용이 조금 더 들거나 목표가에 딱 닿기만 한 경우를 빼도 남아야 해요. 종목 종류마다 따로 판정합니다.</p></section>` : ""}
 <div class="row"><section class="card w3"><h2>10번 거래하면 몇 번을 이겨야 본전일까요</h2>
 <p class="sub" style="font-size:15px">이길 때 버는 돈보다 질 때 잃는 돈이 크면, 절반을 이겨도 손해예요. 수수료와 세금이 그 차이를 만듭니다.</p>
 ${kind("STOCK", "일반 주식", "")}${kind("ETF", "ETF", ` <span class="sub" style="font-weight:400">(팔 때 거래세가 없어요)</span>`)}
@@ -758,7 +761,7 @@ function shadowCard(sh) {
   if (!sh || !sh.enabled) return "";
   const pct = (x) => +(Math.abs(x) * 100).toFixed(2);
   const rows = sh.variants.map((v) => `<li><span class="item" style="cursor:default"><b>목표 ${pct(v.tp_rate)}% · 손절 ${pct(v.sl_rate)}%${v.current ? " (지금 설정)" : ""}</b>
-<span class="small sub num">신호 ${v.n}번 중 ${v.wins}번이 이익으로 끝남</span></span>
+<span class="small sub num">신호 ${v.n}번 중 ${v.wins}번이 이익으로 끝남 · ${v.low_net == null ? "아직 판단하기 일러요" : `운이 나빴다면 한 번 평균 ${signed(v.low_net)}`}</span></span>
 <strong class="num ${v.avg_net >= 0 ? "up" : "down"}">한 번 평균 ${signed(v.avg_net)}</strong></li>`).join("");
   return `<section class="card"><div class="between"><h2>지켜본 신호 전체 (가상)</h2><span class="chip">판정에는 쓰지 않아요</span></div>
 <p class="sub" style="font-size:15px">신호가 났지만 하루 횟수나 쉬는 시간 때문에 연습으로 사지 않은 것까지 포함해, <b>그때 샀다면 어떻게 끝났을지</b>를 지난 1분 단위 가격으로 계산한 기록이에요. 목표와 손절을 다르게 잡았을 때도 함께 따라갑니다. 주문도 연습 매수도 하지 않았습니다.</p>
