@@ -193,6 +193,8 @@ def watch(
                 market_guard=engine.MarketFilter.params_from_config(cfg.strategy),
                 order_amount=ui_service.order_amount(cfg),
                 config_hash=engine.config_fingerprint(cfg.strategy, cfg.risk),
+                shadow_variants=engine.shadow_variants(cfg.strategy),
+                shadow_hash=engine.detect_fingerprint(cfg.strategy),
                 workers=int(rt.get("workers", 8)), prefilter=bool(rt.get("prefilter", True)),
                 prefilter_ratio=float(rt.get("prefilter_ratio", 0.7)),
                 max_spread_rate=float(rt.get("max_spread_rate", 0.004)),

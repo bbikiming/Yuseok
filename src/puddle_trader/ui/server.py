@@ -313,6 +313,7 @@ class Handler(BaseHTTPRequestHandler):
                     t["stale"] = t["invalid"] or (bool(t["open"])
                                                   and t["signal_id"] not in live)
                 hist["paper"] = service.paper_stats(conn, cfg)   # 지금 규칙으로 한 거래 수
+                hist["shadow"] = service.shadow_stats(conn, cfg)
                 return self._json(hist)
             if url.path == "/api/signal":
                 detail = service.signal_detail(conn, cfg, q.get("id", ""))

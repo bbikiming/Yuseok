@@ -136,6 +136,35 @@ def params_fingerprint(det: DetectorParams, ex: ExitParams, session: SessionPara
     return fingerprint(det, ex, session, rules, costs_cfg or {}, market_guard or {})
 
 
+def detect_fingerprint(strategy_cfg: dict[str, Any] | None) -> str:
+    """신호를 고르는 규칙(탐지 조건, 거래 시간, 비용, 지수 급락 가드)만의 지문.
+
+    목표가·손절가·하루 한도는 넣지 않는다. 그림자 추적은 같은 신호를 여러 목표·손절 조합으로
+    따라가므로, 그 값들이 바뀌어도 쌓인 기록을 계속 쓸 수 있어야 한다.
+    """
+    return fingerprint(DetectorParams.from_config(strategy_cfg),
+                       SessionParams.from_config(strategy_cfg),
+                       (strategy_cfg or {}).get("costs") or {},
+                       MarketFilter.params_from_config(strategy_cfg) or {})
+
+
+def shadow_variants(strategy_cfg: dict[str, Any] | None) -> list[tuple[float, float]]:
+    """그림자 추적으로 따라갈 (목표 비율, 손절 비율) 조합: 지금 설정 + 그리드의 조합.
+
+    strategy.yaml 의 shadow.enabled 가 꺼져 있으면 빈 목록.
+    """
+    cfg = strategy_cfg or {}
+    if not (cfg.get("shadow") or {}).get("enabled", False):
+        return []
+    ex = ExitParams.from_config(cfg)
+    out = [(round(ex.take_profit_rate, 6), round(ex.stop_loss_rate, 6))]
+    for tp, sl in ((cfg.get("backtest") or {}).get("grid") or {}).get("tp_sl") or []:
+        pair = (round(float(tp), 6), round(float(sl), 6))
+        if pair not in out:
+            out.append(pair)
+    return out
+
+
 def config_fingerprint(strategy_cfg: dict[str, Any] | None,
                        risk_cfg: dict[str, Any] | None) -> str:
     """지금 설정 파일 그대로의 지문. 연습 매매가 어떤 설정으로 한 것인지 가리는 데 쓴다."""

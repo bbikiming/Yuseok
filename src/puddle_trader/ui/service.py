@@ -280,6 +280,49 @@ def paper_stats(conn: sqlite3.Connection, cfg: AppConfig) -> dict[str, Any]:
             "other": len(valid) - len(mine), "invalid": len(rows) - len(valid)}
 
 
+def shadow_stats(conn: sqlite3.Connection, cfg: AppConfig) -> dict[str, Any]:
+    """그림자 추적의 요약: 신호가 날 때마다 여러 목표·손절 조합으로 샀다면 어떻게 끝났을지.
+
+    지금의 '신호를 고르는 규칙'으로 쌓인 기록만 센다. 규칙 자체가 걸러낸 신호(지수 급락,
+    유의사항, 넓은 스프레드 등)는 빼고 건수만 알려 준다. 판정에는 쓰지 않는다: 하루 횟수나
+    쉬는 시간 같은 제한을 적용하지 않은 가상 기록이고, 1분봉으로 계산한 값이기 때문이다.
+    """
+    from ..realtime.scanner import RULE_FILTERED
+
+    current = engine.detect_fingerprint(cfg.strategy)
+    rows = conn.execute(
+        "SELECT signal_id, reason, tp_rate, sl_rate, exit_time, result, pnl_rate, "
+        "substr(entry_time, 1, 10) AS day FROM shadow_trades WHERE config_hash = ? "
+        "ORDER BY entry_time", (current,)).fetchall()
+    ex = engine.ExitParams.from_config(cfg.strategy)
+    mine = (round(ex.take_profit_rate, 6), round(ex.stop_loss_rate, 6))
+    amount = order_amount(cfg)
+    by_variant: dict[tuple[float, float], list[float]] = {}
+    signals, filtered, waiting, days = set(), set(), set(), set()
+    for r in rows:
+        if r["reason"] in RULE_FILTERED:
+            filtered.add(r["signal_id"])
+            continue
+        if r["exit_time"] is None:
+            waiting.add(r["signal_id"])
+            continue
+        if r["pnl_rate"] is None or r["result"] == "INVALID":
+            continue
+        signals.add(r["signal_id"])
+        days.add(r["day"])
+        key = (round(r["tp_rate"], 6), round(r["sl_rate"], 6))
+        by_variant.setdefault(key, []).append(float(r["pnl_rate"]))
+    variants = []
+    for (tp, sl), nets in sorted(by_variant.items(), key=lambda kv: (kv[0] != mine, kv[0])):
+        wins = sum(1 for n in nets if n > 0)
+        variants.append({"tp_rate": tp, "sl_rate": sl, "current": (tp, sl) == mine,
+                         "n": len(nets), "wins": wins,
+                         "avg_net": round(sum(nets) / len(nets) * amount)})
+    return {"signals": len(signals), "days": len(days), "waiting": len(waiting),
+            "filtered": len(filtered), "variants": variants,
+            "enabled": bool(engine.shadow_variants(cfg.strategy))}
+
+
 def today_events(conn: sqlite3.Connection, cfg: AppConfig, today: date) -> list[dict[str, str]]:
     meta = _symbol_meta(conn)
     day = today.isoformat()

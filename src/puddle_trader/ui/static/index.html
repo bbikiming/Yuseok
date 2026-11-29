@@ -749,7 +749,21 @@ ${h.paper.other ? `<p class="small sub num">거래 규칙을 바꾸기 전에 �
 <p class="note num">한 번 목표가에 팔리면 약 ${signed(k.win)}, 한 번 손절하면 약 ${signed(k.loss)}이에요. 그래서 <b>10번 중 ${k.need_of_10}번은 목표가에 팔려야 본전</b>입니다.</p></section>
 ${s.invalid ? `<p class="note">프로그램이 꺼져 있어서 결과를 확인하지 못한 매매가 <b class="num">${s.invalid}건</b> 있어요. 합계와 판정에는 넣지 않고, 건수로만 남겨 둡니다.</p>` : ""}
 <section class="card"><h2>전체 기록</h2>${tradeList(h.trades, "아직 기록이 없어요. 연습을 시작하면 여기에 쌓입니다.")}
-${h.trades.length ? `<p class="small sub">종목을 누르면 왜 샀고 어떻게 끝났는지 볼 수 있어요.</p>` : ""}</section>`;
+${h.trades.length ? `<p class="small sub">종목을 누르면 왜 샀고 어떻게 끝났는지 볼 수 있어요.</p>` : ""}</section>
+${shadowCard(h.shadow)}`;
+}
+
+/* 그림자 추적: 사지 않은 신호까지 따라가 본 가상 결과 */
+function shadowCard(sh) {
+  if (!sh || !sh.enabled) return "";
+  const pct = (x) => +(Math.abs(x) * 100).toFixed(2);
+  const rows = sh.variants.map((v) => `<li><span class="item" style="cursor:default"><b>목표 ${pct(v.tp_rate)}% · 손절 ${pct(v.sl_rate)}%${v.current ? " (지금 설정)" : ""}</b>
+<span class="small sub num">신호 ${v.n}번 중 ${v.wins}번이 이익으로 끝남</span></span>
+<strong class="num ${v.avg_net >= 0 ? "up" : "down"}">한 번 평균 ${signed(v.avg_net)}</strong></li>`).join("");
+  return `<section class="card"><div class="between"><h2>지켜본 신호 전체 (가상)</h2><span class="chip">판정에는 쓰지 않아요</span></div>
+<p class="sub" style="font-size:15px">신호가 났지만 하루 횟수나 쉬는 시간 때문에 연습으로 사지 않은 것까지 포함해, <b>그때 샀다면 어떻게 끝났을지</b>를 지난 1분 단위 가격으로 계산한 기록이에요. 목표와 손절을 다르게 잡았을 때도 함께 따라갑니다. 주문도 연습 매수도 하지 않았습니다.</p>
+${sh.variants.length ? `<ul class="list">${rows}</ul>` : `<p class="sub">아직 끝난 기록이 없어요. 신호가 나면 여기에 쌓입니다.</p>`}
+<p class="small sub num">지금까지 ${sh.days}일 동안 신호 ${sh.signals}번${sh.waiting ? ` · 결과를 기다리는 신호 ${sh.waiting}번` : ""}${sh.filtered ? ` · 규칙이 걸러낸 신호 ${sh.filtered}번은 빼고 셌어요` : ""}. 금액은 수수료·세금을 뺀 값이에요. 같은 날 여러 신호는 서로 비슷하게 움직이므로, 횟수가 많아 보여도 그만큼 확실한 것은 아닙니다.</p></section>`;
 }
 
 /* ---------- 설정 ---------- */

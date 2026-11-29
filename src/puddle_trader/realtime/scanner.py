@@ -79,6 +79,23 @@ class ClosedTrade:
 
 
 @dataclass
+class _Shadow:
+    """실제로 연습 매수했는지와 상관없이, 신호 하나를 여러 목표·손절 조합으로 따라가는 기록."""
+    spec: SymbolSpec
+    signal_id: str
+    entry_time: datetime
+    entry_price: float
+    end: datetime                              # 보유 시간이 끝나는 시각 (또는 장 마감)
+    variants: list[tuple[str, float, float]]   # (행 id, 목표가, 손절가)
+    tries: int = 0
+
+
+# 규칙 자체가 걸러낸 신호의 사유. 그 밖의 사유(하루 횟수, 쉬는 시간, 한도 등)는 위험 관리를 위해
+# 스스로 건 제한이라, '규칙대로라면 샀을 신호'로 본다.
+RULE_FILTERED = ("market_drop", "warning", "wide_spread", "too_late", "no_book")
+
+
+@dataclass
 class _DayState:
     day: Any = None
     entries: int = 0
@@ -115,12 +132,15 @@ def load_day_state(conn: sqlite3.Connection | None, day: Any, limits: LimitParam
 
 
 def replay_exit(pos: Position, bars: list[Bar], end: datetime, upto: datetime,
-                weak_win_rate: float) -> tuple[datetime, float, str] | None:
+                weak_win_rate: float, entry_bar_tp: bool = False,
+                ) -> tuple[datetime, float, str] | None:
     """진입 뒤의 1분봉으로 청산을 다시 계산한다. upto 까지 청산이 없으면 None.
 
     지켜보지 못한 구간이므로 불리한 쪽으로 본다: 같은 봉에서 목표가와 손절가가 모두 닿으면
     손절, 진입한 봉의 고가는 목표가 도달로 치지 않는다 (진입 전에 찍힌 값일 수 있다).
     end: 보유 시간이 끝나는 시각(또는 장 마감). 그때까지 안 팔렸으면 직전 종가에 판 것으로 본다.
+    entry_bar_tp: 진입한 봉의 고가도 목표가 도달로 친다. 분이 바뀐 직후에 진입한 경우에만 쓴다
+    (그 봉의 고가는 진입 뒤에 찍힌 값이다. 백테스트의 가정과 같다).
     """
     entry_min = pos.entry_time.replace(second=0, microsecond=0)
     last_close: float | None = None
@@ -133,7 +153,7 @@ def replay_exit(pos: Position, bars: list[Bar], end: datetime, upto: datetime,
         if b.low <= pos.sl:
             ref = pos.sl if b.ts == entry_min else min(b.open, pos.sl)
             return bar_end, pos.cost.sell_fill(ref), "LOSS"
-        if b.ts > entry_min and b.high >= pos.tp:
+        if (b.ts > entry_min or entry_bar_tp) and b.high >= pos.tp:
             return bar_end, pos.tp, "WIN"
         last_close = b.close
     if upto < end:
@@ -175,6 +195,8 @@ class Scanner:
         market_guard: dict[str, Any] | None = None,
         order_amount: float | None = None,
         config_hash: str | None = None,
+        shadow_variants: list[tuple[float, float]] | None = None,
+        shadow_hash: str | None = None,
         now_fn=None,
         sleep=time.sleep,
         stats: LatencyStats | None = None,
@@ -184,6 +206,10 @@ class Scanner:
         market_guard: {proxy, lookback_minutes, min_return}. 지수 대용 종목이 급락 중이면 쉰다.
         order_amount: 1회 주문 금액. 한 주 값이 이보다 비싸면 사지 않는다.
         config_hash: 지금 설정의 지문 (risk.fingerprint). 신호와 연습 매매에 함께 남긴다.
+        shadow_variants: [(목표 비율, 손절 비율)]. 주면 그림자 추적을 켠다: 신호가 날 때마다
+            (하루 횟수·쉬는 시간·한도 때문에 사지 않은 신호도) 이 조합들로 샀다면 어떻게
+            끝났을지를 1분봉으로 계산해 shadow_trades 에 쌓는다. 연습 매매와는 따로 센다.
+        shadow_hash: 신호를 고르는 규칙(탐지·거래 시간·비용·지수 가드)의 지문.
         """
         self.md = md
         self.symbols = symbols
@@ -195,6 +221,9 @@ class Scanner:
         self.calendar_fn = calendar_fn
         self.order_amount = order_amount
         self.config_hash = config_hash
+        self.shadow_variants = list(shadow_variants or []) if conn is not None else []
+        self.shadow_hash = shadow_hash
+        self._shadow_open: dict[str, _Shadow] = {}     # 종목 id → 따라가는 중인 신호 (종목당 하나)
         self._market = market_guard or None
         self._proxy_code = str(self._market["proxy"]).split(":")[-1] if self._market else None
         self._proxy_tape = PriceTape(
@@ -495,20 +524,29 @@ class Scanner:
             else:
                 out["pending"] += 1          # 지금은 지켜보지 않는 종목: 시간이 지난 뒤 확정한다
         self._state = _DayState()            # 방금 확정한 결과를 넣어 오늘 상태를 다시 만든다
+        self._load_shadows()
         return out
 
     # ---- 2) 분 마감 처리 ----------------------------------------------------
-    def _eligible(self, spec: SymbolSpec, boundary: datetime) -> bool:
+    def _limit_reason(self, spec: SymbolSpec, boundary: datetime) -> str | None:
+        """이 종목을 지금 살 수 없는 이유 (스스로 건 제한). 없으면 None."""
         sid, st = spec.id, self._state
         if sid in self.positions:
-            return False
+            return "holding"
         if st.per_symbol.get(sid, 0) >= self.limits.max_symbol_entries_per_day:
-            return False
+            return "symbol_cap"
         if st.blocked_until.get(sid, boundary) > boundary:
-            return False
-        if not self.prefilter or not self.tape.covered(sid, boundary):
+            return "cooldown"
+        return None
+
+    def _dipped(self, spec: SymbolSpec, boundary: datetime) -> bool:
+        """최근에 충분히 빠진 적이 있는가 (분봉을 조회할 가치가 있는가)."""
+        if not self.prefilter or not self.tape.covered(spec.id, boundary):
             return True          # 워밍업 중에는 판단할 수 없으니 분봉을 직접 본다
-        return self.tape.max_drawdown(sid) <= self.det.min_drop_rate * self.prefilter_ratio
+        return self.tape.max_drawdown(spec.id) <= self.det.min_drop_rate * self.prefilter_ratio
+
+    def _eligible(self, spec: SymbolSpec, boundary: datetime) -> bool:
+        return self._limit_reason(spec, boundary) is None and self._dipped(spec, boundary)
 
     def _completed_bars(self, spec: SymbolSpec, boundary: datetime) -> list[Bar] | None:
         """방금 닫힌 봉(boundary-1분)까지의 당일 완성봉.
@@ -633,30 +671,46 @@ class Scanner:
         _, _, entry_from, entry_until = self._bounds(boundary)
         if not (entry_from <= boundary < entry_until):
             return []
+        # 지금은 아무것도 사지 않는 이유 (전체에 해당). 그림자 추적이 꺼져 있으면 여기서 끝낸다.
+        blocked: str | None = None
         if self._state.entries >= self.limits.max_daily_entries:
-            return []
-        if self.entry_block(boundary):
+            blocked = "daily_cap"
+        elif reason := self.entry_block(boundary):
             self.stats.count("skipped_halted")
-            return []
-        if self._market_dropping(boundary):
+            blocked = reason
+        elif self._market_dropping(boundary):
             self.stats.count("skipped_market_drop")
+            blocked = "market_drop"
+        if blocked and not self.shadow_variants:
             return []
-        candidates = [s for s in self.symbols if self._eligible(s, boundary)]
-        self.stats.count("minute_closes")
-        self.stats.count("candidates", len(candidates))
+        real = [] if blocked else [s for s in self.symbols if self._eligible(s, boundary)]
+        # 사지는 않지만 신호가 나는지는 지켜볼 종목 (그림자 추적): 종목 → 사지 않는 이유
+        watch_only: dict[str, str] = {}
+        if self.shadow_variants:
+            taken = {s.id for s in real}
+            for s in self.symbols:
+                if s.id in taken or s.id in self._shadow_open or not self._dipped(s, boundary):
+                    continue
+                why = blocked or self._limit_reason(s, boundary)
+                if why and why != "holding":
+                    watch_only[s.id] = why
+        candidates = real + [s for s in self.symbols if s.id in watch_only]
+        if not blocked:
+            self.stats.count("minute_closes")
+            self.stats.count("candidates", len(real))
         if not candidates:
             self.stats.add("minute_close_ms", (time.perf_counter() - t0) * 1000)
             return []
 
         # 후보가 적으면 호가를 분봉과 동시에 조회해 둔다. 신호가 났을 때 왕복 1회를 아낀다.
+        # (지켜보기만 하는 종목은 호가·유의사항을 조회하지 않는다. 사지 않을 것이므로.)
         self._book_futures = {}
-        if len(candidates) <= self.speculative_books:
-            self._book_futures = {s.id: self._pool.submit(self._orderbook, s)
-                                  for s in candidates}
+        if len(real) <= self.speculative_books:
+            self._book_futures = {s.id: self._pool.submit(self._orderbook, s) for s in real}
         self._warn_futures = {}
-        if self.warnings_fn is not None and len(candidates) <= self.speculative_books:
+        if self.warnings_fn is not None and len(real) <= self.speculative_books:
             self._warn_futures = {s.id: self._pool.submit(self._clear_of_warnings, s)
-                                  for s in candidates}
+                                  for s in real}
         candle_futures = [self._pool.submit(self._completed_bars, s, boundary)
                           for s in candidates]
         self._wait_all(candle_futures, pump, pump_interval)
@@ -666,7 +720,11 @@ class Scanner:
             if not bars:
                 continue
             sig = evaluate(bars, len(bars) - 1, self.det)
-            if sig is not None:
+            if sig is None:
+                continue
+            if spec.id in watch_only:
+                self._shadow(spec, sig, boundary, watch_only[spec.id])
+            else:
                 signals.append((spec, sig, bars))
         self.stats.add("detect_done_ms", (time.perf_counter() - t0) * 1000)
 
@@ -674,6 +732,8 @@ class Scanner:
         if signals:
             signals.sort(key=lambda x: x[1].score, reverse=True)
             room = self.limits.max_daily_entries - self._state.entries
+            for spec, sig, _ in signals[room:]:
+                self._shadow(spec, sig, boundary, "daily_cap")
             signals = signals[:room]
             books: dict[str, dict[str, Any] | None] = {}
             refetch: dict[str, Future] = {}
@@ -698,10 +758,14 @@ class Scanner:
             for spec, sig, _ in signals:
                 if spec.id in clear and not clear[spec.id].result():
                     self.stats.count("skipped_warning")
+                    self._shadow(spec, sig, boundary, "warning")
                     continue      # 유의사항이 있거나 확인하지 못했다: 사지 않는다
-                pos = self._open_position(spec, sig, books[spec.id], boundary, t0)
+                pos, why = self._open_position(spec, sig, books[spec.id], boundary, t0)
                 if pos is not None:
                     opened.append(pos)
+                    self._shadow(spec, sig, boundary, "entered", pos.entry_price)
+                else:
+                    self._shadow(spec, sig, boundary, why)
 
         if self.conn is not None:
             t_db = time.perf_counter()
@@ -712,6 +776,114 @@ class Scanner:
             self.stats.add("db_ms", (time.perf_counter() - t_db) * 1000)
         self.stats.add("minute_close_ms", (time.perf_counter() - t0) * 1000)
         return opened
+
+    # ---- 그림자 추적 --------------------------------------------------------
+    def _shadow(self, spec: SymbolSpec, sig: Signal, boundary: datetime, reason: str,
+                entry_price: float | None = None) -> None:
+        """신호 하나를 여러 목표·손절 조합으로 따라가기 시작한다 (가상, 주문 없음).
+
+        reason: 'entered'(연습으로 샀다) 또는 사지 않은 이유. entry_price 를 모르면 방금 본
+        가격에서 한 칸 비싸게 산 것으로 본다 (백테스트의 가정과 같다).
+        결과는 보유 시간이 끝난 뒤 1분봉으로 계산한다 (resolve_shadows).
+        """
+        if not self.shadow_variants or spec.id in self._shadow_open:
+            return
+        cost = self.costs[spec.id]
+        if entry_price is None:
+            last = self.tape.last(spec.id)
+            if last is None:
+                return
+            entry_price = cost.buy_fill(last)
+        now = self.now_fn()
+        end = min(now + timedelta(minutes=self.ex.max_hold_minutes), self._bounds(boundary)[1])
+        signal_id = f"signal_{boundary:%Y%m%d_%H%M%S}_{spec.code}"
+        if reason != "entered":      # 산 신호는 _open_position 이 이미 기록했다
+            self.conn.execute(
+                "INSERT OR IGNORE INTO signals(id, symbol_id, detected_at, strategy, entry_price, "
+                "puddle_score, rule_passed, decision, reason, features_json, config_hash) "
+                "VALUES (?,?,?,?,?,?,1,'SKIP',?,?,?)",
+                (signal_id, spec.id, boundary.isoformat(), "puddle_rebound", entry_price,
+                 sig.score, reason, json.dumps(sig.features), self.config_hash),
+            )
+        variants = []
+        for k, (tp_rate, sl_rate) in enumerate(self.shadow_variants):
+            row_id = f"sh_{signal_id}_{k}"
+            tp = ceil_to_tick(entry_price * (1 + tp_rate), cost.security_type)
+            sl = floor_to_tick(entry_price * (1 + sl_rate), cost.security_type)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO shadow_trades(id, signal_id, symbol_id, reason, tp_rate, "
+                "sl_rate, entry_time, entry_price, tp_price, sl_price, end_time, config_hash) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (row_id, signal_id, spec.id, reason, tp_rate, sl_rate, now.isoformat(),
+                 entry_price, tp, sl, end.isoformat(), self.shadow_hash),
+            )
+            variants.append((row_id, tp, sl))
+        self._shadow_open[spec.id] = _Shadow(spec, signal_id, now, entry_price, end, variants)
+        self.stats.count("shadow_signals")
+
+    def _load_shadows(self) -> None:
+        """끝나지 않은 그림자 기록을 DB 에서 다시 읽는다 (프로그램을 다시 켠 경우)."""
+        if self.conn is None or not self.shadow_variants:
+            return
+        rows = self.conn.execute(
+            "SELECT h.id, h.signal_id, h.symbol_id, h.entry_time, h.entry_price, h.tp_price, "
+            "h.sl_price, h.end_time, y.market, y.code, y.name, y.security_type "
+            "FROM shadow_trades h JOIN symbols y ON y.id = h.symbol_id "
+            "WHERE h.exit_time IS NULL ORDER BY h.entry_time, h.id").fetchall()
+        watched = {s.id: s for s in self.symbols}
+        for r in rows:
+            sid = r["symbol_id"]
+            sh = self._shadow_open.get(sid)
+            if sh is None or sh.signal_id != r["signal_id"]:
+                if sh is not None:
+                    continue         # 한 종목에 하나만 따라간다. 뒤의 것은 다음에 켤 때 처리된다
+                spec = watched.get(sid) or SymbolSpec(r["market"], r["code"], r["name"],
+                                                      r["security_type"])
+                self.costs.setdefault(sid, CostModel.from_config(self._costs_cfg,
+                                                                 spec.security_type))
+                sh = self._shadow_open[sid] = _Shadow(
+                    spec, r["signal_id"], datetime.fromisoformat(r["entry_time"]),
+                    float(r["entry_price"]), datetime.fromisoformat(r["end_time"]), [])
+            sh.variants.append((r["id"], float(r["tp_price"]), float(r["sl_price"])))
+
+    def resolve_shadows(self, now: datetime | None = None) -> int:
+        """보유 시간이 끝난 그림자 기록의 결과를 1분봉으로 계산한다. 반환: 확정한 신호 수.
+
+        백테스트와 같은 방식이다: 같은 봉에서 목표가와 손절가가 모두 닿으면 손절로 친다.
+        분봉을 구하지 못하면 평가 불가(INVALID)로 닫는다.
+        """
+        now = now or self.now_fn()
+        done = 0
+        for sid, sh in list(self._shadow_open.items()):
+            if now < sh.end + ONE_MINUTE + self.settle:      # 마지막 봉이 닫히고 반영될 때까지
+                continue
+            try:
+                bars, reached = self._bars_since(sh.spec, sh.entry_time)
+            except TossApiError:
+                self.stats.count("shadow_errors")
+                sh.tries += 1
+                if sh.tries < 5:
+                    continue                                 # 다음 분에 다시 시도한다
+                bars, reached = [], False
+            cost = self.costs[sid]
+            for row_id, tp, sl in sh.variants:
+                exit_price: float | None = None
+                when, result, net = sh.end, "INVALID", None
+                if reached:
+                    pos = Position(sh.spec, sh.signal_id, sh.entry_time, sh.entry_price, tp, sl,
+                                   sh.end, cost)
+                    when, exit_price, result = replay_exit(
+                        pos, bars, sh.end, sh.end, self.ex.weak_win_rate, entry_bar_tp=True)
+                    net = cost.net_rate(sh.entry_price, exit_price)
+                self.conn.execute(
+                    "UPDATE shadow_trades SET exit_time=?, exit_price=?, result=?, pnl_rate=? "
+                    "WHERE id=?", (when.isoformat(), exit_price, result, net, row_id))
+            del self._shadow_open[sid]
+            done += 1
+        if done:
+            self.conn.commit()
+            self.stats.count("shadow_resolved", done)
+        return done
 
     def _market_dropping(self, boundary: datetime) -> bool:
         """지수 대용 종목이 급락 중인가 (백테스트의 MarketFilter 와 같은 기준)."""
@@ -748,28 +920,29 @@ class Scanner:
         return book, done
 
     def _open_position(self, spec: SymbolSpec, sig: Signal, book: dict[str, Any] | None,
-                       boundary: datetime, t0: float) -> Position | None:
+                       boundary: datetime, t0: float) -> tuple[Position | None, str]:
+        """연습으로 산다. 사지 않았으면 (None, 이유)."""
         asks = [float(a["price"]) for a in (book or {}).get("asks") or []]
         bids = [float(b["price"]) for b in (book or {}).get("bids") or []]
         if not asks or not bids:
-            return None
+            return None, "no_book"
         ask, bid = min(asks), max(bids)
         spread = (ask - bid) / ((ask + bid) / 2)
         if spread > self.max_spread_rate:
             self.stats.count("skipped_wide_spread")
-            return None
+            return None, "wide_spread"
         cost = self.costs[spec.id]
         now = self.now_fn()
         if now - boundary > self.max_signal_age:
             self.stats.count("skipped_too_late")
-            return None
+            return None, "too_late"
         entry_price = ask          # 시장가 매수는 최우선 매도호가에 체결된다고 본다
         qty = None
         if self.order_amount is not None:
             qty = int(self.order_amount // entry_price)
             if qty < 1:            # 한 주가 1회 금액보다 비싸다: 금액 한도를 넘겨 사지 않는다
                 self.stats.count("skipped_over_budget")
-                return None
+                return None, "over_budget"
         latency_ms = (time.perf_counter() - t0) * 1000
         signal_id = f"signal_{boundary:%Y%m%d_%H%M%S}_{spec.code}"
         pos = Position(
@@ -798,7 +971,7 @@ class Scanner:
                 (f"pt_{signal_id}", signal_id, now.isoformat(), entry_price, pos.tp, pos.sl,
                  qty, self.config_hash),
             )
-        return pos
+        return pos, "entered"
 
     def _store_bars(self, spec: SymbolSpec, bars: list[Bar]) -> None:
         self.conn.executemany(
@@ -826,6 +999,7 @@ class Scanner:
         holding_interval = (min(poll_interval, poll_interval_holding)
                             if poll_interval_holding else poll_interval)
         announced: str | None = None       # 마지막으로 알린 '새로 사지 않는 이유'
+        shadow_checked: datetime | None = None
 
         def pump() -> None:
             """분 마감 조회를 기다리는 동안의 가격 폴링 (손절 감시)."""
@@ -878,6 +1052,12 @@ class Scanner:
                     announced = block
                     if on_event:
                         on_event("halt" if block else "resume", block)
+            minute = now.replace(second=0, microsecond=0)
+            if self._shadow_open and minute != shadow_checked and not self.positions:
+                # 1분에 한 번만, 장이 끝난 뒤에도 확정한다. 분봉 조회가 이 루프를 잠깐 붙잡으므로
+                # 연습 매매를 들고 있는 동안에는 미룬다 (손절 감시가 먼저다).
+                shadow_checked = minute
+                self.resolve_shadows(self.now_fn())
             interval = (self.watch_interval(holding_interval) if self.positions
                         else poll_interval)
             stop.wait(self._next_wait(self.now_fn(), done_boundary, interval,
