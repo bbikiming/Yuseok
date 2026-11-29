@@ -123,6 +123,6 @@ def test_day_signals_lists_only_bars_where_the_rule_fires():
     bars = day_with_outcome(DAY, "win")
     found = engine.day_signals(bars, DET)
     # 09:35 봉에서 신호가 난다. 그다음 봉도 조건에 맞지만, 보유 중이라 실제로는 건너뛴다.
-    assert [i for i, _sig in found][0] == 35 and all(i >= 35 for i, _sig in found)
+    assert found[0][0] == 35 and all(i >= 35 for i, _sig in found)
     assert len(engine.simulate_day("KR:T", bars, DET, EX, SES, COST)) == 1
     assert engine.day_signals(bars[:1], DET) == []
