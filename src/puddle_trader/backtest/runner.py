@@ -163,11 +163,23 @@ def sibling_median(rows: list[dict[str, Any]], best: dict[str, Any]) -> float | 
     return near[mid] if len(near) % 2 else (near[mid - 1] + near[mid]) / 2
 
 
+def grid_guard(guard: dict[str, Any] | None,
+               bt_cfg: dict[str, Any] | None) -> tuple[str | None, int, float]:
+    """그리드의 '지수 급락이면 쉼' 조합이 쓸 (대용 종목, 몇 분, 수익률 기준).
+
+    engine.apply_combo 가 연습 설정에 옮길 때 쓰는 값과 같아야 한다.
+    """
+    g = guard or {}
+    return (g.get("proxy") or (bt_cfg or {}).get("market_proxy"),
+            int(g.get("lookback_minutes", 5)), float(g.get("min_return", -0.005)))
+
+
 def run_grid(
     data: Data, costs: dict[str, CostModel], groups: dict[str, str],
     det: DetectorParams, ex: engine.ExitParams, session: engine.SessionParams,
     limits: engine.LimitParams, bt_cfg: dict[str, Any] | None,
     alphas: dict[str, float] | None = None,
+    guard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """가설 그리드를 표본 내에서 돌리고, 가장 좋은 조합만 표본 외에서 검증한다.
 
@@ -176,12 +188,15 @@ def run_grid(
     (4) 목표가를 한 칸 지나쳐야 팔린다고 볼 때. 그리고 (5) 1등과 한 가지만 다른 조합들도
     표본 내에서 대체로 남아야 한다.
     alphas: 종목군별 유의수준. 같은 검증 구간을 여러 번 봤으면 작게 준다 (verdict.py).
+    guard: strategy.yaml 의 market_guard. '지수 급락이면 쉼' 조합을 시험할 때 실시간 감시가
+        쓸 값(대용 종목, 몇 분, 몇 %)과 같은 값으로 시험한다. 통과한 조합을 연습 설정에
+        옮기면 이 값으로 돌기 때문이다.
     """
     bt_cfg = bt_cfg or {}
     train_ratio = float(bt_cfg.get("train_ratio", 0.7))
     min_in = int(bt_cfg.get("min_trades_in_sample", 30))
     min_out = int(bt_cfg.get("min_trades_out_of_sample", 50))
-    mfilter = build_market_filter(data, bt_cfg.get("market_proxy"))
+    mfilter = build_market_filter(data, *grid_guard(guard, bt_cfg))
     combos = grid_combos(bt_cfg.get("grid"), has_proxy=mfilter is not None)
 
     out: dict[str, Any] = {"mode": "grid", "n_combos": len(combos), "groups": {},

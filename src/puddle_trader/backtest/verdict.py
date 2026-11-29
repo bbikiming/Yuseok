@@ -38,11 +38,11 @@ def plain_reason(reason: str) -> str:
 
 def rules_hash(det: DetectorParams, ex: engine.ExitParams, session: engine.SessionParams,
                limits: engine.LimitParams, costs_cfg: dict[str, Any] | None,
-               bt_cfg: dict[str, Any] | None) -> str:
+               bt_cfg: dict[str, Any] | None, guard: dict[str, Any] | None = None) -> str:
     """시험에 넣은 규칙 묶음의 지문. 이것이 달라지면 '다른 규칙으로 다시 본 것'이다."""
     bt = bt_cfg or {}
     return fingerprint(det, ex, session, limits, costs_cfg or {}, bt.get("grid") or {},
-                       bt.get("train_ratio", 0.7), bt.get("market_proxy"))
+                       bt.get("train_ratio", 0.7), list(runner.grid_guard(guard, bt)))
 
 
 def register_looks(conn: sqlite3.Connection, data: runner.Data, groups: dict[str, str],
@@ -83,10 +83,11 @@ def evaluate(conn: sqlite3.Connection, strategy_cfg: dict[str, Any],
     session = engine.SessionParams.from_config(strategy_cfg)
     limits = engine.LimitParams.from_config(risk_cfg, strategy_cfg)
     bt_cfg = strategy_cfg.get("backtest")
-    rules = rules_hash(det, ex, session, limits, strategy_cfg.get("costs"), bt_cfg)
+    guard = strategy_cfg.get("market_guard")
+    rules = rules_hash(det, ex, session, limits, strategy_cfg.get("costs"), bt_cfg, guard)
     looks = register_looks(conn, data, groups, bt_cfg, rules)
     res = runner.run_grid(data, costs, groups, det, ex, session, limits, bt_cfg,
-                          {g: v["alpha"] for g, v in looks.items()})
+                          {g: v["alpha"] for g, v in looks.items()}, guard)
     out_groups: dict[str, Any] = {}
     for name, g in res["groups"].items():
         best = g["best"]

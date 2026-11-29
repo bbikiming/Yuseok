@@ -133,3 +133,25 @@ def test_sibling_median_ignores_combos_that_differ_in_more_than_one_way():
             {"combo": {"a": 2, "b": 2}, "in_sample": {"n": 9, "expectancy": 0.5}}]   # 둘 다 다름
     assert runner.sibling_median(rows, best) == pytest.approx(-0.008)
     assert runner.sibling_median(rows[:1], best) is None
+
+
+def test_the_grid_tests_the_market_guard_values_that_practice_will_use():
+    """'지수 급락이면 쉼' 조합은 연습 설정에 옮겼을 때 쓰일 값으로 시험해야 한다."""
+    from puddle_trader.strategy.detector import DetectorParams
+
+    bt = {"market_proxy": "KR:069500"}
+    assert runner.grid_guard(None, bt) == ("KR:069500", 5, -0.005)
+    guard = {"enabled": False, "proxy": "KR:114800", "lookback_minutes": 3, "min_return": -0.01}
+    assert runner.grid_guard(guard, bt) == ("KR:114800", 3, -0.01)
+    combo = {"take_profit_rate": 0.01, "stop_loss_rate": -0.005, "min_drop_rate": -0.012,
+             "max_drop_rate": -0.035, "skip_open_minutes": 10, "market_filter": True}
+    applied = engine.apply_combo({"market_guard": guard, "backtest": bt}, combo)
+    params = engine.MarketFilter.params_from_config(applied)
+    assert (params["proxy"], params["lookback_minutes"], params["min_return"]) == \
+        runner.grid_guard(guard, bt)
+    # 설정에 대용 종목이 없으면, 저장하는 변경에 시험한 대용 종목을 함께 적는다
+    assert engine.combo_patch(combo, {"backtest": bt})["strategy"]["market_guard"] == {
+        "enabled": True, "proxy": "KR:069500"}
+    rules = (DetectorParams(), engine.ExitParams(), engine.SessionParams(), engine.LimitParams(),
+             {})
+    assert verdict.rules_hash(*rules, bt, guard) != verdict.rules_hash(*rules, bt, None)

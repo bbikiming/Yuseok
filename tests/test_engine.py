@@ -172,3 +172,37 @@ def test_strict_fill_requires_price_to_trade_through_the_target():
     assert engine.simulate_day("KR:T", bars, DET, strict, SES, COST)[0].result == "WIN"
     stricter = engine.ExitParams(tp_through_ticks=2)              # 100,500: 닿지 못했다
     assert engine.simulate_day("KR:T", bars, DET, stricter, SES, COST)[0].result != "WIN"
+
+
+# ---- 체결 규칙 불변식 ------------------------------------------------------------
+def test_signals_never_use_bars_from_the_future():
+    """어느 시점의 신호든, 그 시점까지의 봉만 가지고 다시 계산해도 같아야 한다."""
+    from puddle_trader.strategy.detector import evaluate
+
+    for outcome in ("win", "loss", "both", "timeout"):
+        bars = day_with_outcome(DAY, outcome)
+        for i in range(len(bars)):
+            full, cut = evaluate(bars, i, DET), evaluate(bars[: i + 1], i, DET)
+            assert (full is None) == (cut is None)
+            if full is not None:
+                assert (full.score, full.features) == (cut.score, cut.features)
+
+
+def test_fills_happen_after_the_signal_and_inside_the_bar():
+    """진입은 신호 봉이 끝난 뒤, 체결가는 그 봉이 실제로 거래된 범위(±한 칸) 안이어야 한다."""
+    tick = 100
+    for outcome in ("win", "loss", "both", "timeout"):
+        bars = {b.ts.isoformat(): b for b in day_with_outcome(DAY, outcome)}
+        for t in engine.simulate_day("KR:T", list(bars.values()), DET, EX, SES, COST):
+            assert t.entry_time > t.signal_time and t.exit_time >= t.entry_time
+            entry_bar, exit_bar = bars[t.entry_time], bars[t.exit_time]
+            assert entry_bar.low <= t.entry_price <= entry_bar.high + tick
+            assert exit_bar.low - tick <= t.exit_price <= exit_bar.high
+            assert t.entry_price == entry_bar.open + tick          # 다음 봉 시가에서 한 칸 불리하게
+
+
+def test_no_entry_when_the_next_bar_is_far_away():
+    """신호 뒤 거래가 끊겨 다음 봉이 한참 뒤에 오면, 그 가격에 샀다고 보지 않는다."""
+    bars = [b for b in day_with_outcome(DAY, "win")
+            if not (36 <= (b.ts.hour - 9) * 60 + b.ts.minute <= 45)]     # 09:36~09:45 봉 없음
+    assert engine.simulate_day("KR:T", bars, DET, EX, SES, COST) == []

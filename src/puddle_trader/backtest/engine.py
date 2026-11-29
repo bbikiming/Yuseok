@@ -189,15 +189,20 @@ def apply_combo(strategy_cfg: dict[str, Any] | None, combo: dict[str, Any]) -> d
     return cfg
 
 
-def combo_patch(combo: dict[str, Any]) -> dict[str, Any]:
+def combo_patch(combo: dict[str, Any],
+                strategy_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """apply_combo 와 같은 변경을 local.yaml 에 쓸 patch 로."""
+    applied = apply_combo(strategy_cfg, combo)["market_guard"]
+    guard = {"enabled": bool(combo["market_filter"])}
+    if guard["enabled"] and applied.get("proxy"):
+        guard["proxy"] = applied["proxy"]          # 설정에 대용 종목이 없으면 시험한 것을 쓴다
     return {"strategy": {
         "exit": {"take_profit_2_rate": float(combo["take_profit_rate"]),
                  "stop_loss_rate": float(combo["stop_loss_rate"])},
         "puddle": {"min_drop_rate": float(combo["min_drop_rate"]),
                    "max_drop_rate": float(combo["max_drop_rate"])},
         "session": {"skip_open_minutes": int(combo["skip_open_minutes"])},
-        "market_guard": {"enabled": bool(combo["market_filter"])},
+        "market_guard": guard,
     }}
 
 

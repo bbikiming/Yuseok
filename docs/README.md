@@ -24,6 +24,7 @@ Puddle Trader CLI 설계·기획·구현 문서 모음.
 - [SETUP.md](SETUP.md) — 개발 환경 설정 가이드
 - [UI.md](UI.md) — 화면(로컬 웹): 설계 원칙, 화면별 내용, API, 보호 장치
 - [SAFETY.md](SAFETY.md) — 안전장치: 하루 한도, 재시작 복구, 시장 상태 가드, 설정 보호
+- [VERDICT.md](VERDICT.md) — 판정: 과거로 시험의 통과 조건, 통과한 규칙으로 연습하기, 실시간과의 대조
 - [SHADOW.md](SHADOW.md) — 그림자 추적: 사지 않은 신호와 다른 목표·손절 조합의 가상 기록 (판정에는 쓰지 않음)
 - [AUTO_SESSIONS.md](AUTO_SESSIONS.md) — 무인 자동 운영 설계: 미국장·국내장, 세션 스케줄러, 실제 주문 단계의 조건 (설계만, 미구현)
 - [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Phase별 구현 체크리스트

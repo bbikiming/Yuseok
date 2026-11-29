@@ -57,6 +57,7 @@ tradebot backtest --grid               # 가설 그리드 + 표본 외 검증 �
 tradebot backtest --latency-sweep      # 진입이 늦어질 때 기대값이 얼마나 깎이는지
 
 # 지연 검증
+tradebot compare                       # 실시간이 낸 신호를 그날의 확정된 1분봉으로 다시 계산해 대조
 tradebot bench --latency-ms 150        # 가짜 서버로 분 마감 처리 지연 측정 (API 키 불필요)
 tradebot latency --candle-lag          # 실제 토스 API 응답 시간·한도·분봉 반영 지연 (장중)
 

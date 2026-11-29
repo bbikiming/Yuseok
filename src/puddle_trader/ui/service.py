@@ -12,7 +12,7 @@ from typing import Any
 
 from .. import notify, risk
 from ..backtest import engine, metrics
-from ..config import AppConfig, pending_overrides
+from ..config import AppConfig, next_weekday, pending_overrides, today_kst
 from ..costs import CostModel, ceil_to_tick, floor_to_tick
 from ..db import repository as repo
 
@@ -353,15 +353,77 @@ def today_events(conn: sqlite3.Connection, cfg: AppConfig, today: date) -> list[
     return sorted(events, key=lambda e: e["at"], reverse=True)
 
 
+# ---- 통과한 규칙과 지금 연습하는 규칙 ---------------------------------------------
+def verdict_match(cfg: AppConfig, result: dict[str, Any] | None,
+                  later: AppConfig | None = None) -> dict[str, Any]:
+    """과거로 시험을 통과한 규칙과 지금 설정이 같은가.
+
+    과거 시험은 여러 조합 가운데 하나를 골라 통과시킨다. 연습 매매가 다른 설정으로 돌면
+    통과한 규칙을 연습하는 것이 아니다. 종목군별로 지문을 비교한다.
+
+    same: 지금 설정과 같은 종목군, scheduled: 다음 거래일부터 같아질 종목군,
+    stale: 시험한 뒤에 다른 설정이 바뀌어 다시 시험해야 하는 종목군.
+    """
+    current = engine.config_fingerprint(cfg.strategy, cfg.risk)
+    groups = (result or {}).get("groups") or {}
+    passed = [name for name, g in groups.items() if g.get("passed")]
+    same = [name for name in passed if groups[name].get("rules") == current]
+    # 시험한 뒤에 조합에 들어 있지 않은 설정(금액, 하루 횟수, 비용, 보유 시간 등)이 바뀌었으면
+    # 조합을 옮겨도 시험한 규칙이 되지 않는다. 다시 시험해야 한다.
+    stale = [name for name in passed if name not in same and groups[name].get("combo")
+             and engine.config_fingerprint(
+                 engine.apply_combo(cfg.strategy, groups[name]["combo"]), cfg.risk)
+             != groups[name].get("rules")]
+    # later: 기다리는 변경까지 적용된 설정. 다음 거래일에 같아질 종목군을 가린다.
+    ahead = engine.config_fingerprint(later.strategy, later.risk) if later else None
+    scheduled = [name for name in passed
+                 if name not in same and ahead and groups[name].get("rules") == ahead]
+    return {"passed": passed, "same": same, "stale": stale, "scheduled": scheduled,
+            "match": None if not passed else bool(same)}
+
+
+def rules_match(cfg: AppConfig, result: dict[str, Any] | None) -> dict[str, Any]:
+    """verdict_match 에, 기다리는 설정 변경이 있으면 그것이 적용된 뒤의 비교까지 더한다."""
+    later = (AppConfig.load(today=next_weekday(today_kst())) if pending_overrides() else None)
+    return verdict_match(cfg, result, later)
+
+
+def combo_text(combo: dict[str, Any]) -> str:
+    """조합을 한 문장으로 (화면의 확인 창과 목록에 쓴다)."""
+    parts = [f"목표 {combo['take_profit_rate'] * 100:.2g}% · 손절 "
+             f"{abs(combo['stop_loss_rate']) * 100:.2g}%",
+             f"{abs(combo['min_drop_rate']) * 100:.2g}~{abs(combo['max_drop_rate']) * 100:.2g}% "
+             "빠졌을 때만",
+             f"장 시작 {combo['skip_open_minutes']}분 뒤부터",
+             "지수가 급락 중이면 쉼" if combo.get("market_filter") else "지수 급락 확인 없음"]
+    return ", ".join(parts)
+
+
+def combo_plan(cfg: AppConfig, combo: dict[str, Any]) -> dict[str, Any]:
+    """통과한 조합을 연습 설정으로 옮기는 patch 와, 바로 적용해도 되는지.
+
+    조합은 통째로 적용한다 (일부만 적용하면 시험한 적 없는 규칙이 된다). 손절이 지금보다
+    넓어지면 한도를 넓히는 변경이므로 다음 거래일부터 적용한다.
+    """
+    current_sl = float(cfg.strategy.get("exit", {}).get("stop_loss_rate", -0.005))
+    return {"patch": engine.combo_patch(combo, cfg.strategy),
+            "later": float(combo["stop_loss_rate"]) < current_sl - 1e-12}
+
+
 # ---- 실전까지 5단계 ----------------------------------------------------------
 def journey(*, connected: bool, has_keys: bool, cover_days: int, verdict: str | None,
-            paper: dict[str, Any], demo: bool = False) -> list[dict[str, Any]]:
-    """각 단계의 상태: done / current / locked. 앞 단계를 통과해야 다음이 열린다."""
+            paper: dict[str, Any], demo: bool = False,
+            rules_match: bool | None = None) -> list[dict[str, Any]]:
+    """각 단계의 상태: done / current / locked. 앞 단계를 통과해야 다음이 열린다.
+
+    rules_match: 통과한 규칙과 지금 연습 설정이 같은가 (verdict_match). False 면 3단계는
+    끝난 것이 아니다: 통과한 것은 다른 규칙이다.
+    """
+    tested = verdict == "pass" and rules_match is not False
     if demo:
         done = [True, True, True, False, False]
     else:
-        done = [connected, cover_days >= NEED_DAYS, verdict == "pass", bool(paper.get("passed")),
-                False]
+        done = [connected, cover_days >= NEED_DAYS, tested, bool(paper.get("passed")), False]
     if connected:
         connect_text = "토스증권 계좌와 연결했어요"
     elif has_keys:
@@ -369,7 +431,8 @@ def journey(*, connected: bool, has_keys: bool, cover_days: int, verdict: str | 
     else:
         connect_text = "설정에서 토스증권 키를 넣어 주세요"
     verdict_text = {
-        "pass": "지난 기록에서 규칙이 통했어요",
+        "pass": ("지난 기록에서 규칙이 통했어요" if tested else
+                 "통과한 규칙과 지금 연습 규칙이 달라요. '과거로 시험'에서 맞춰 주세요"),
         "fail": "지난 기록에서 규칙이 통하지 않았어요",
         "hold": "기록이 모자라 아직 판단할 수 없어요",
     }.get(verdict or "", "아직 시험하지 않았어요")

@@ -104,6 +104,7 @@ def build_status(app: UiApp, remote: bool = False,
         conn.close()
     auth = state.get("auth") or {}
     verdict = (state.get("backtest") or {}).get("verdict")
+    match = service.rules_match(cfg, state.get("backtest"))
     session = [e for e in app.session_events() if e["at"][:10] == now.date().isoformat()]
     n_symbols = (3 if app.demo else
                  sum(1 for x in favorites.load()["symbols"] if x.get("enabled", True)))
@@ -121,7 +122,7 @@ def build_status(app: UiApp, remote: bool = False,
         "watchlist": app.watchlist(),
         "journey": service.journey(connected=bool(auth.get("ok")), has_keys=has_keys(),
                                    cover_days=cover["days"], verdict=verdict, paper=paper,
-                                   demo=app.demo),
+                                   demo=app.demo, rules_match=match["match"]),
         "economics": service.economics(cfg),
         "events": sorted(events + session, key=lambda e: e["at"], reverse=True)[:12],
     }
@@ -331,8 +332,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(detail)
             if url.path == "/api/backtest":
                 state = app.load_state()
+                result = state.get("backtest")
+                for g in ((result or {}).get("groups") or {}).values():
+                    if g.get("combo"):
+                        g["combo_text"] = service.combo_text(g["combo"])
                 return self._json({
-                    "coverage": service.coverage(conn), "result": state.get("backtest"),
+                    "coverage": service.coverage(conn), "result": result,
+                    "match": service.rules_match(cfg, result),
                     "economics": service.economics(cfg), "has_keys": has_keys(),
                     "backfill": app.backfill_task.snapshot(),
                     "backtest": app.backtest_task.snapshot(), "demo": app.demo,
@@ -419,6 +425,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"values": service.read_settings(AppConfig.load()),
                                "pending": service.pending_settings(),
                                "economics": service.economics(AppConfig.load())})
+        if url.path == "/api/backtest/apply":
+            # 과거로 시험을 통과한 조합을 연습 설정으로 옮긴다 (사람이 확인한 뒤에만, 통째로).
+            groups = (app.load_state().get("backtest") or {}).get("groups") or {}
+            g = groups.get(str(body.get("group", "")))
+            if not g or not g.get("passed") or not g.get("combo"):
+                raise ApiError(400, "통과한 규칙이 없어요. 먼저 과거로 시험해 주세요")
+            if body.get("confirm") is not True:
+                raise ApiError(400, "확인이 필요해요")
+            cfg = AppConfig.load()
+            if str(body.get("group")) in service.verdict_match(
+                    cfg, {"groups": groups})["stale"]:
+                raise ApiError(409, "시험한 뒤에 다른 설정이 바뀌었어요. "
+                                    "과거로 시험을 다시 해 주세요")
+            plan = service.combo_plan(cfg, g["combo"])
+            start = next_weekday(today_kst())
+            if plan["later"]:
+                if self._remote():
+                    raise ApiError(403, "손절이 넓어지는 변경은 컴퓨터에서만 할 수 있어요")
+                if app.live_positions():
+                    raise ApiError(409, "연습 매매를 들고 있는 동안에는 손절을 넓힐 수 없어요")
+                save_local_overrides({}, plan["patch"], start)
+            else:
+                save_local_overrides(plan["patch"])
+            return self._json({"applied": not plan["later"],
+                               "from": start.isoformat() if plan["later"] else None,
+                               "match": service.rules_match(AppConfig.load(),
+                                                            app.load_state().get("backtest"))})
         if url.path == "/api/settings/pending/cancel":
             cancel_pending()
             return self._json({"pending": service.pending_settings()})

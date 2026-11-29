@@ -1233,3 +1233,95 @@ def test_halt_notice_and_recovery_summary_are_plain_sentences():
     text = service.recovered_text({"closed": 2, "resumed": 1, "invalid": 1, "pending": 0})
     assert text == ("2건은 지난 가격 기록으로 결과를 확정했어요, 1건은 이어서 지켜봐요, "
                     "1건은 결과를 확인하지 못했어요")
+
+
+# ---- 과거 시험을 통과한 규칙과 연습 규칙 맞추기 ----------------------------------
+def passed_result(cfg: AppConfig, **combo_changes) -> dict:
+    """ETF 는 통과, 일반 주식은 통과 못 한 '과거로 시험' 결과 (조합은 지금 설정에서 조금 다르게)."""
+    combo = {"take_profit_rate": 0.012, "stop_loss_rate": -0.004, "min_drop_rate": -0.015,
+             "max_drop_rate": -0.035, "skip_open_minutes": 30, "market_filter": True}
+    combo.update(combo_changes)
+    rules = engine.config_fingerprint(engine.apply_combo(cfg.strategy, combo), cfg.risk)
+    return {"verdict": "pass", "groups": {
+        "ETF": {"passed": True, "combo": combo, "rules": rules, "reasons": []},
+        "STOCK": {"passed": False, "combo": dict(combo, skip_open_minutes=10), "rules": "x",
+                  "reasons": ["평균적으로 잃었어요"]}}}
+
+
+def test_passed_rules_are_compared_with_the_practice_rules(workdir):
+    cfg = AppConfig.load()
+    assert service.verdict_match(cfg, None)["match"] is None    # 통과한 것이 없으면 비교하지 않는다
+    result = passed_result(cfg)
+    match = service.verdict_match(cfg, result)
+    assert match == {"passed": ["ETF"], "same": [], "stale": [], "scheduled": [], "match": False}
+    # 통과했어도 다른 규칙으로 연습하고 있으면 3단계는 끝난 것이 아니다
+    steps = service.journey(connected=True, has_keys=True, cover_days=25, verdict="pass",
+                            paper={"n": 0, "passed": False}, rules_match=False)
+    assert [s["status"] for s in steps][:4] == ["done", "done", "current", "locked"]
+    assert "달라요" in steps[2]["detail"]
+    # 조합을 통째로 옮기면 같은 규칙이 된다
+    plan = service.combo_plan(cfg, result["groups"]["ETF"]["combo"])
+    assert plan["later"] is False                                     # 손절이 좁아지는 쪽
+    save_local_overrides(plan["patch"])
+    assert service.verdict_match(AppConfig.load(), result)["same"] == ["ETF"]
+    # 1회 금액만 바꾼 것은 규칙을 바꾸지 않는다 (하루 손실 한도가 그대로라면)
+    save_local_overrides({"risk": {"capital": {"max_order_amount_krw": 200_000}}})
+    assert service.verdict_match(AppConfig.load(), result)["same"] == ["ETF"]
+    # 조합에 없는 규칙(보유 시간)을 바꾸면, 조합을 옮겨도 시험한 규칙이 아니다
+    save_local_overrides({"strategy": {"exit": {"max_hold_minutes": 20}}})
+    match = service.verdict_match(AppConfig.load(), result)
+    assert match["same"] == [] and match["stale"] == ["ETF"] and match["match"] is False
+
+
+def test_passed_rules_are_applied_whole_after_a_confirmation(served):
+    app, api = served
+    assert api.post("/api/backtest/apply", {"group": "ETF", "confirm": True})[0] == 400
+    result = passed_result(AppConfig.load())
+    app.update_state(backtest=result)
+    body = api.get("/api/backtest")[1]
+    assert body["match"]["match"] is False and "목표 1.2% · 손절 0.4%" in \
+        body["result"]["groups"]["ETF"]["combo_text"]
+    assert "달라요" in api.get("/api/status")[1]["journey"][2]["detail"]
+    assert api.post("/api/backtest/apply", {"group": "ETF"})[0] == 400         # 확인 없이는 안 된다
+    assert api.post("/api/backtest/apply", {"group": "STOCK", "confirm": True})[0] == 400
+    assert not (Path("config") / "local.yaml").exists()
+    status, body = api.post("/api/backtest/apply", {"group": "ETF", "confirm": True})
+    assert status == 200 and body["applied"] is True and body["from"] is None
+    assert body["match"]["same"] == ["ETF"] and body["match"]["match"] is True
+    cfg = AppConfig.load()
+    assert cfg.strategy["exit"]["take_profit_2_rate"] == 0.012
+    assert cfg.strategy["puddle"]["min_drop_rate"] == -0.015
+    assert cfg.strategy["session"]["skip_open_minutes"] == 30
+    assert "통했어요" in api.get("/api/status")[1]["journey"][2]["detail"]
+    # 시험한 뒤에 다른 설정이 바뀌었으면 옮기지 않고 다시 시험하라고 한다
+    api.post("/api/settings", {"max_hold_minutes": 20})
+    assert api.get("/api/backtest")[1]["match"]["stale"] == ["ETF"]
+    status, body = api.post("/api/backtest/apply", {"group": "ETF", "confirm": True})
+    assert status == 409 and "다시" in body["error"]
+
+
+def test_a_wider_stop_from_the_passed_rules_waits_like_any_loosening(served, served_phone):
+    app, api = served
+    start = config_mod.next_weekday(config_mod.today_kst())
+    result = passed_result(AppConfig.load(), stop_loss_rate=-0.007)
+    app.update_state(backtest=result)
+    app.live_positions = lambda: {"sig1": 99_500.0}
+    status, body = api.post("/api/backtest/apply", {"group": "ETF", "confirm": True})
+    assert status == 409 and "들고 있는" in body["error"]
+    app.live_positions = lambda: {}
+    status, body = api.post("/api/backtest/apply", {"group": "ETF", "confirm": True})
+    assert status == 200 and body["applied"] is False and body["from"] == start.isoformat()
+    # 조합은 통째로 기다린다. 목표가만 먼저 바뀌면 시험한 적 없는 규칙이 된다
+    assert AppConfig.load().strategy["exit"]["take_profit_2_rate"] == 0.009
+    assert body["match"]["same"] == [] and body["match"]["scheduled"] == ["ETF"]
+    later = AppConfig.load(today=start)
+    assert later.strategy["exit"]["stop_loss_rate"] == -0.007
+    assert service.verdict_match(later, result)["same"] == ["ETF"]
+
+    papp, papi, handler = served_phone
+    papp.update_state(backtest=result)
+    papi.post("/api/login", {"code": handler.access.code})
+    cookie = {"Cookie": papi.headers["Set-Cookie"].split(";")[0]}
+    status, body = papi.post("/api/backtest/apply", {"group": "ETF", "confirm": True},
+                             headers=cookie)
+    assert status == 403 and "컴퓨터" in body["error"]

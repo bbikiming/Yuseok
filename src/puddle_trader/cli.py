@@ -284,6 +284,48 @@ def ui(
 
 
 @app.command()
+def compare(
+    day: str = typer.Option("", "--date", help="YYYY-MM-DD (기본: 오늘)"),
+) -> None:
+    """실시간 감시가 낸 신호를 그날의 확정된 1분봉으로 다시 계산한 신호와 대조한다.
+
+    장이 끝난 뒤 `tradebot backfill` 로 그날 분봉을 받은 다음 실행한다.
+    """
+    from datetime import date as _date
+    from datetime import datetime
+
+    from .backtest.compare import compare_day
+    from .db import repository as repo
+
+    cfg = AppConfig.load()
+    target = _date.fromisoformat(day) if day else datetime.now(repo.KST).date()
+    conn = _open_db()
+    res = compare_day(conn, cfg.strategy, target)
+    conn.close()
+    pct = lambda x: "—" if x is None else f"{x:.0%}"  # noqa: E731
+    typer.echo(f"[COMPARE] {res['day']} · 분봉이 있는 종목 {res['symbols']}개")
+    if res["no_bars"]:
+        typer.echo(f"  분봉이 없어 대조하지 못한 종목: {', '.join(res['no_bars'])} "
+                   "(`tradebot backfill` 먼저)")
+    typer.echo(f"  실시간 신호 {res['live_signals']}건 · 확정 봉으로 계산한 신호 "
+               f"{res['backtest_signals']}건")
+    typer.echo(f"  실시간 신호가 확정 봉으로도 신호인 비율: {pct(res['precision'])} "
+               f"(어긋난 것 {len(res['only_live'])}건)")
+    typer.echo(f"  그날의 첫 신호를 실시간도 낸 비율: {pct(res['recall'])} "
+               f"(놓친 것 {len(res['missed'])}건 / {res['first_signals']}건)")
+    if res["entry_gap"] is not None:
+        typer.echo(f"  진입가 차이(실시간 − 백테스트 가정): {res['entry_gap']:+.3%} "
+                   f"({res['entries_compared']}건 평균). 양수면 비용 가정을 올려야 한다.")
+    for row in res["only_live"][:10]:
+        typer.echo(f"    확정 봉으로는 신호가 아님: {row['symbol_id']} {row['at']}")
+    for row in res["missed"][:10]:
+        typer.echo(f"    실시간이 놓침: {row['symbol_id']} {row['at']}")
+    if res["precision"] is not None and res["precision"] < 0.95:
+        typer.echo("  [확인 필요] 실시간이 본 봉과 과거 기록이 다릅니다. "
+                   "`tradebot latency --candle-lag` 로 분봉 확정 시점을 확인하세요.")
+
+
+@app.command()
 def bench(
     symbols: int = typer.Option(20, "--symbols"),
     signals: int = typer.Option(1, "--signals", help="동시에 신호가 나는 종목 수"),
@@ -594,12 +636,13 @@ def backtest(
         from .backtest import verdict as verdict_mod
 
         bt_cfg = cfg.strategy.get("backtest")
+        guard = cfg.strategy.get("market_guard")
         # 같은 검증 구간을 여러 규칙으로 볼수록 기준을 높인다 (화면의 "과거로 시험"과 같은 기록).
         looks = verdict_mod.register_looks(
             conn, data, groups, bt_cfg,
-            verdict_mod.rules_hash(det, ex, session, limits, costs_cfg, bt_cfg))
+            verdict_mod.rules_hash(det, ex, session, limits, costs_cfg, bt_cfg, guard))
         res = runner.run_grid(data, costs, groups, det, ex, session, limits, bt_cfg,
-                              {g: v["alpha"] for g, v in looks.items()})
+                              {g: v["alpha"] for g, v in looks.items()}, guard)
         if not res["market_filter_available"]:
             typer.echo("  참고: 지수 대용 종목의 1분봉이 없어 장세 필터 조합은 건너뜁니다.")
         typer.echo(f"가설 조합 {res['n_combos']}개")
