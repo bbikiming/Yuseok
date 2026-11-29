@@ -758,15 +758,24 @@ async function viewHistory() {
 <div class="stat"><div>목표가에 팔림</div><div>${s.wins}번</div></div><div class="stat"><div>손절</div><div>${s.losses}번</div></div>
 <div class="stat"><div>시간 종료</div><div>${s.timeouts}번</div></div>
 <div class="stat"><div>합계 (수수료·세금 뺀 뒤)</div><div class="${s.closed ? cls : ""}">${s.closed ? signed(s.net_total) : "—"}</div></div></div>
-<div class="between" style="font-size:15px"><span class="num">지금 규칙으로 <b>${NEED}번 중 ${n}번</b> 쌓였어요</span>
-<span class="sub">${n < NEED ? `${NEED}번이 쌓여야 운과 실력을 구분할 수 있어요` : "판단할 만큼 쌓였어요"}</span></div>
+<div class="between" style="font-size:15px"><span class="num">지금 규칙으로 <b>${NEED}번 중 ${n}번</b> 쌓였어요 · 거래한 날 ${h.paper.days}일 / ${h.paper.need_days}일</span>
+${paperChip(h.paper)}</div>
 <div class="meter" role="img" aria-label="필요한 ${NEED}번 중 ${n}번의 연습 매매가 끝났습니다"><div style="width:${n / NEED * 100}%"></div></div>
+<p class="num" style="font-size:15px"><b>${esc(h.paper.text)}</b></p>
+<p class="small sub num">판정은 ${NEED}번째부터 ${h.paper.step}번마다 정해진 때에만 해요. 볼 때마다 다시 계산하면 우연히 좋아 보이는 순간에 통과하기 쉽기 때문이에요. ${h.paper.max}번까지 통과하지 못하면 이 규칙은 멈춥니다.</p>
 ${h.paper.other ? `<p class="small sub num">거래 규칙을 바꾸기 전에 한 ${h.paper.other}번은 위 횟수에 넣지 않아요. 서로 다른 규칙의 결과를 섞으면 판단할 수 없기 때문이에요.</p>` : ""}
 <p class="note num">한 번 목표가에 팔리면 약 ${signed(k.win)}, 한 번 손절하면 약 ${signed(k.loss)}이에요. 그래서 <b>10번 중 ${k.need_of_10}번은 목표가에 팔려야 본전</b>입니다.</p></section>
 ${s.invalid ? `<p class="note">프로그램이 꺼져 있어서 결과를 확인하지 못한 매매가 <b class="num">${s.invalid}건</b> 있어요. 합계와 판정에는 넣지 않고, 건수로만 남겨 둡니다.</p>` : ""}
 <section class="card"><h2>전체 기록</h2>${tradeList(h.trades, "아직 기록이 없어요. 연습을 시작하면 여기에 쌓입니다.")}
 ${h.trades.length ? `<p class="small sub">종목을 누르면 왜 샀고 어떻게 끝났는지 볼 수 있어요.</p>` : ""}</section>
 ${shadowCard(h.shadow)}`;
+}
+
+function paperChip(p) {
+  if (p.state === "pass") return `<span class="chip pass">통과</span>`;
+  if (p.state === "stop") return `<span class="chip fail">중단</span>`;
+  if (p.state === "continue") return `<span class="chip">계속</span>`;
+  return `<span class="chip">모으는 중</span>`;
 }
 
 /* 그림자 추적: 사지 않은 신호까지 따라가 본 가상 결과 */

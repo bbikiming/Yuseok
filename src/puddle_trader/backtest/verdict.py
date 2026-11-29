@@ -1,4 +1,4 @@
-"""과거로 시험의 판정: 통과 / 통과 못 함 / 판정 보류.
+"""판정. 과거로 시험(통과 / 통과 못 함 / 판정 보류)과 연습 매매(통과 / 계속 / 중단).
 
 화면과 CLI 가 같은 절차를 쓴다. runner.run_grid 가 계산하고, 여기서는
 - 같은 검증 구간을 몇 번째 보는지 세어 기준(유의수준)을 높이고,
@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
+from functools import lru_cache
 from typing import Any
 
 from ..risk import fingerprint
 from ..strategy.detector import DetectorParams
 from . import engine, runner
+from .metrics import bootstrap_mean_ci
 
 BASE_ALPHA = 0.10
 
@@ -118,3 +121,59 @@ def evaluate(conn: sqlite3.Connection, strategy_cfg: dict[str, Any],
     return {"verdict": "pass" if passed else "fail", "days": days, "groups": out_groups,
             "passed_groups": passed,
             "reasons": [] if passed else ["수수료·세금을 빼면 남지 않았거나, 거래 수가 모자라요."]}
+
+
+# ---- 연습 매매의 세 갈래 판정 ------------------------------------------------------
+PAPER_MIN_TRADES = 100     # 이만큼 쌓이기 전에는 판정하지 않는다
+PAPER_MIN_DAYS = 20        # 거래한 날이 이만큼은 되어야 한다 (며칠의 장세로 통과하지 않게)
+PAPER_STEP = 50            # 판정은 이 간격의 정해진 시점에만 한다
+PAPER_MAX_TRADES = 500     # 여기까지 통과하지 못하면 멈춘다
+
+
+def paper_checkpoints() -> list[int]:
+    return list(range(PAPER_MIN_TRADES, PAPER_MAX_TRADES + 1, PAPER_STEP))
+
+
+@lru_cache(maxsize=8)
+def _paper_interval(rates: tuple[float, ...], days: tuple[str, ...],
+                    alpha: float) -> tuple[float, float]:
+    return bootstrap_mean_ci(list(rates), n_boot=5000, alpha=alpha, groups=list(days))
+
+
+def paper_verdict(net_rates: Sequence[float], days: Sequence[str]) -> dict[str, Any]:
+    """연습 매매 기록(시간순 순수익률, 각 거래의 거래일)의 판정.
+
+    state:
+      collecting  아직 100번이 안 됐다. 판정하지 않는다
+      continue    판정 시점에 봤지만 운과 구분되지 않는다. 다음 시점까지 계속한다
+      pass        거래일 단위 신뢰구간의 하한이 0보다 크다
+      stop        본전 아래가 분명하거나(상한 < 0), 500번까지 통과하지 못했다
+
+    볼 때마다 다시 계산하면 우연히 좋아 보이는 순간에 통과하기 쉽다. 그래서 100번째부터
+    50번마다 정해진 시점(judged_at)까지의 거래만으로 판정하고, 그 사이에는 결과가 바뀌지
+    않는다. 판정 시점이 여러 번(9번)이므로 유의수준을 그 수로 나눈다.
+    """
+    n = len(net_rates)
+    points = paper_checkpoints()
+    out: dict[str, Any] = {
+        "n": n, "days": len(set(days)), "need": PAPER_MIN_TRADES, "need_days": PAPER_MIN_DAYS,
+        "max": PAPER_MAX_TRADES, "step": PAPER_STEP, "judged_at": None, "judged_days": None,
+        "expectancy": None,
+        "next_at": next((k for k in points if k > n), None),
+    }
+    reached = [k for k in points if k <= n]
+    if not reached:
+        return {**out, "state": "collecting", "passed": False}
+    k = reached[-1]
+    rates, used_days = tuple(float(r) for r in net_rates[:k]), tuple(days[:k])
+    n_days = len(set(used_days))
+    mean = sum(rates) / k
+    low, high = _paper_interval(rates, used_days, BASE_ALPHA / len(points))
+    if n_days >= PAPER_MIN_DAYS and mean > 0 and low > 0:
+        state = "pass"
+    elif (n_days >= PAPER_MIN_DAYS and high < 0) or k >= PAPER_MAX_TRADES:
+        state = "stop"
+    else:
+        state = "continue"
+    return {**out, "state": state, "passed": state == "pass", "judged_at": k,
+            "judged_days": n_days, "expectancy": mean}

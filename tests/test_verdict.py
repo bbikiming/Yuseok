@@ -155,3 +155,53 @@ def test_the_grid_tests_the_market_guard_values_that_practice_will_use():
     rules = (DetectorParams(), engine.ExitParams(), engine.SessionParams(), engine.LimitParams(),
              {})
     assert verdict.rules_hash(*rules, bt, guard) != verdict.rules_hash(*rules, bt, None)
+
+
+# ---- 연습 매매의 세 갈래 판정 ------------------------------------------------------
+def _paper(n, per_day, rate_of):
+    """n 번의 연습 매매를 하루 per_day 번씩. rate_of(i) 가 i 번째 거래의 순수익률."""
+    start = date(2026, 1, 5)
+    return ([rate_of(i) for i in range(n)],
+            [(start + timedelta(days=i // per_day)).isoformat() for i in range(n)])
+
+
+def test_practice_is_not_judged_before_100_trades():
+    v = verdict.paper_verdict(*_paper(99, 3, lambda i: 0.004))        # 99번을 모두 이겼어도
+    assert v["state"] == "collecting" and not v["passed"]
+    assert (v["n"], v["need"], v["next_at"], v["judged_at"]) == (99, 100, 100, None)
+    assert verdict.paper_checkpoints() == [100, 150, 200, 250, 300, 350, 400, 450, 500]
+
+
+def test_practice_passes_only_when_days_agree_and_enough_days_were_traded():
+    win = lambda i: 0.004 if i % 3 else -0.003                        # noqa: E731
+    v = verdict.paper_verdict(*_paper(100, 4, win))                   # 25거래일, 꾸준히 남음
+    assert v["state"] == "pass" and v["passed"] and v["judged_at"] == 100
+    assert v["judged_days"] == 25 and v["expectancy"] > 0
+    # 같은 거래라도 10일 동안 몰아서 했으면 통과가 아니다 (며칠의 장세일 수 있다)
+    v = verdict.paper_verdict(*_paper(100, 10, win))
+    assert v["state"] == "continue" and v["judged_days"] == 10 and v["next_at"] == 150
+    # 평균은 남지만 좋은 날 며칠이 다 만든 것이면 운과 구분되지 않는다
+    lumpy = lambda i: 0.03 if i // 4 in (3, 11) else -0.0012          # noqa: E731
+    v = verdict.paper_verdict(*_paper(100, 4, lumpy))
+    assert v["expectancy"] > 0 and v["state"] == "continue"
+
+
+def test_practice_is_judged_only_at_fixed_points():
+    """판정 시점 사이에 쌓인 거래는 다음 시점까지 결과를 바꾸지 않는다."""
+    good_then_bad = lambda i: (0.004 if i % 3 else -0.003) if i < 100 else -0.008   # noqa: E731
+    at_100 = verdict.paper_verdict(*_paper(100, 4, good_then_bad))
+    at_149 = verdict.paper_verdict(*_paper(149, 4, good_then_bad))
+    assert at_100["state"] == at_149["state"] == "pass" and at_149["judged_at"] == 100
+    assert at_149["n"] == 149 and at_149["next_at"] == 150
+    at_150 = verdict.paper_verdict(*_paper(150, 4, good_then_bad))    # 다음 시점에서 다시 본다
+    assert at_150["judged_at"] == 150 and at_150["state"] != "pass"
+
+
+def test_practice_stops_when_clearly_losing_or_after_500_trades():
+    losing = lambda i: -0.005 if i % 3 else 0.003                     # noqa: E731
+    v = verdict.paper_verdict(*_paper(100, 4, losing))
+    assert v["state"] == "stop" and v["judged_at"] == 100
+    flat = lambda i: 0.002 if (i // 4) % 2 else -0.002                # 본전 근처  # noqa: E731
+    assert verdict.paper_verdict(*_paper(450, 4, flat))["state"] == "continue"
+    v = verdict.paper_verdict(*_paper(520, 4, flat))
+    assert v["state"] == "stop" and v["judged_at"] == 500 and v["next_at"] is None

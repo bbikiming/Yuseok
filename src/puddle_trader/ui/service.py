@@ -11,7 +11,7 @@ from datetime import date, datetime
 from typing import Any
 
 from .. import notify, risk
-from ..backtest import engine, metrics
+from ..backtest import engine, metrics, verdict
 from ..config import AppConfig, next_weekday, pending_overrides, today_kst
 from ..costs import CostModel, ceil_to_tick, floor_to_tick
 from ..db import repository as repo
@@ -19,7 +19,7 @@ from ..db import repository as repo
 SHADOW_MIN_SIGNALS = 30  # 그림자 기록의 참고 하한을 보여 주기 시작하는 신호 수
 SHADOW_MIN_DAYS = 10     # ... 와 거래일 수
 NEED_DAYS = 20          # 과거로 시험에 필요한 최소 거래일
-NEED_PAPER_TRADES = 50  # 실전 단계가 열리려면 필요한 연습 매매 수
+NEED_PAPER_TRADES = verdict.PAPER_MIN_TRADES  # 이만큼 쌓여야 연습 매매를 판정한다
 REF_PRICE = 100_000.0   # "한 번 거래하면 얼마" 예시의 기준 주가
 
 
@@ -266,20 +266,40 @@ def coverage(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def paper_stats(conn: sqlite3.Connection, cfg: AppConfig) -> dict[str, Any]:
-    """연습 매매 기록의 통과 여부 (백테스트와 같은 기준).
+    """연습 매매 기록의 세 갈래 판정: 통과 / 계속 / 중단 (verdict.paper_verdict).
 
     지금 설정으로 한 거래만 센다. 설정을 바꾸기 전의 거래(other)와 결과를 확인하지 못한
     거래(invalid)는 건수만 따로 알려 준다. 서로 다른 규칙의 성적을 섞으면 판정이 뜻을 잃는다.
     """
     current = engine.config_fingerprint(cfg.strategy, cfg.risk)
-    rows = conn.execute("SELECT pnl_rate, result, config_hash FROM paper_trades "
-                        "WHERE exit_time IS NOT NULL ORDER BY exit_time").fetchall()
+    rows = conn.execute(
+        "SELECT pnl_rate, result, config_hash, substr(entry_time, 1, 10) AS day "
+        "FROM paper_trades WHERE exit_time IS NOT NULL ORDER BY exit_time").fetchall()
     valid = [r for r in rows if r["pnl_rate"] is not None and r["result"] != "INVALID"]
     mine = [r for r in valid if r["config_hash"] == current]
-    m = metrics.summarize([float(r["pnl_rate"]) for r in mine], [r["result"] for r in mine])
-    ok, reasons = metrics.passes(m, NEED_PAPER_TRADES)
-    return {"n": m["n"], "need": NEED_PAPER_TRADES, "passed": ok, "reasons": reasons,
-            "other": len(valid) - len(mine), "invalid": len(rows) - len(valid)}
+    out = verdict.paper_verdict([float(r["pnl_rate"]) for r in mine], [r["day"] for r in mine])
+    out.update(other=len(valid) - len(mine), invalid=len(rows) - len(valid))
+    out["text"] = paper_text(out)
+    return out
+
+
+def paper_text(p: dict[str, Any]) -> str:
+    """연습 매매 판정을 한 문장으로 (실전까지의 4단계와 연습 기록 화면)."""
+    state, k = p.get("state"), p.get("judged_at")
+    if state == "pass":
+        return f"연습 {k}번에서도 수수료·세금을 빼고 남았어요"
+    if state == "stop":
+        if k and k >= p["max"]:
+            return f"연습 {k}번까지 했지만 남는다고 볼 수 없었어요. 이 규칙은 여기서 멈춰요"
+        return f"연습 {k}번을 보니 잃는 쪽이 분명해요. 이 규칙은 여기서 멈춰요"
+    if state == "continue":
+        if p["judged_days"] < p["need_days"]:
+            why = f"거래한 날이 {p['judged_days']}일뿐이에요 ({p['need_days']}일 필요)"
+        else:
+            why = "아직 운과 구분되지 않아요"
+        return f"연습 {k}번까지 봤어요. {why}. 다음 판정은 {p['next_at']}번째"
+    return (f"연습 매매 {p.get('n', 0)}번 / {p.get('need', NEED_PAPER_TRADES)}번 필요"
+            + (f" (거래한 날 {p['days']}일 / {p['need_days']}일)" if "days" in p else ""))
 
 
 def shadow_stats(conn: sqlite3.Connection, cfg: AppConfig) -> dict[str, Any]:
@@ -441,7 +461,7 @@ def journey(*, connected: bool, has_keys: bool, cover_days: int, verdict: str | 
         "지난 가격 기록을 모았어요" if cover_days >= NEED_DAYS
         else f"지난 가격 기록 {cover_days}일치 / {NEED_DAYS}일치 필요",
         verdict_text,
-        f"연습 매매 {paper.get('n', 0)}번 / {NEED_PAPER_TRADES}번 필요"
+        paper_text(paper)
         + (f" (설정을 바꾸기 전 {paper['other']}번은 따로 세요)" if paper.get("other") else ""),
         "연습 결과가 기준을 넘으면 열려요 (아직 준비 중인 기능)",
     ]

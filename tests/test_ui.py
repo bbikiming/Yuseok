@@ -1209,7 +1209,8 @@ def test_practice_count_only_includes_trades_made_with_the_current_rules(served)
     stats = service.paper_stats(conn, cfg)
     assert (stats["n"], stats["other"], stats["invalid"]) == (0, 1, 0)
     paper = _api.get("/api/history")[1]["paper"]          # 연습 기록 화면도 같은 수를 보여 준다
-    assert (paper["n"], paper["other"], paper["need"]) == (0, 1, 50)
+    assert (paper["n"], paper["other"], paper["need"]) == (0, 1, 100)
+    assert paper["state"] == "collecting" and "0번 / 100번 필요" in paper["text"]
     current = engine.config_fingerprint(cfg.strategy, cfg.risk)
     conn.execute("update paper_trades set config_hash = ?", (current,))
     conn.commit()
@@ -1223,6 +1224,30 @@ def test_practice_count_only_includes_trades_made_with_the_current_rules(served)
                             paper=stats)
     assert "설정을 바꾸기 전 1번은 따로 세요" in steps[3]["detail"]
     conn.close()
+
+
+def test_practice_verdict_reads_as_one_sentence():
+    base = {"n": 120, "need": 100, "days": 30, "need_days": 20, "max": 500, "next_at": 150,
+            "judged_at": 100, "judged_days": 25}
+    assert service.paper_text({"n": 12, "need": 100, "days": 4, "need_days": 20,
+                               "state": "collecting"}) == \
+        "연습 매매 12번 / 100번 필요 (거래한 날 4일 / 20일)"
+    assert service.paper_text(dict(base, state="pass")) == \
+        "연습 100번에서도 수수료·세금을 빼고 남았어요"
+    assert "운과 구분되지 않아요. 다음 판정은 150번째" in \
+        service.paper_text(dict(base, state="continue"))
+    assert "거래한 날이 12일뿐" in service.paper_text(dict(base, state="continue",
+                                                        judged_days=12))
+    assert "잃는 쪽이 분명" in service.paper_text(dict(base, state="stop"))
+    assert "500번까지 했지만" in service.paper_text(dict(base, state="stop", judged_at=500))
+    # 4단계는 통과했을 때만 끝난다. 중단이면 그 문장을 그대로 보여 준다
+    stopped = dict(base, state="stop", passed=False)
+    steps = service.journey(connected=True, has_keys=True, cover_days=30, verdict="pass",
+                            paper=stopped)
+    assert steps[3]["status"] == "current" and "멈춰요" in steps[3]["detail"]
+    steps = service.journey(connected=True, has_keys=True, cover_days=30, verdict="pass",
+                            paper=dict(base, state="pass", passed=True))
+    assert steps[3]["status"] == "done" and steps[4]["status"] != "done"
 
 
 def test_halt_notice_and_recovery_summary_are_plain_sentences():
