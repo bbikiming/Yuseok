@@ -1,0 +1,24 @@
+mode:
+  default: paper          # 연습(paper)만 있다. 실주문 코드는 없고, 켜는 설정도 두지 않는다.
+
+capital:
+  max_order_amount_krw: 300000   # 1회 주문 금액. 한 주 값이 이보다 비싸면 사지 않는다.
+  # 하루 손실 한도 (엔진이 강제한다. 닿으면 그날은 새로 사지 않는다). 두 값 중 작은 쪽을 쓴다.
+  #   multiple: 손절 한 번의 손실(손절폭 + 왕복 비용)의 몇 배까지 잃으면 멈출지
+  #   krw     : 금액으로 정한 상한
+  max_daily_loss_multiple: 3
+  max_daily_loss_krw: 100000
+  max_daily_entries: 5
+  max_symbol_entries_per_day: 2
+
+# 청산 기준(익절/손절/보유시간)은 strategy.yaml 의 exit 에서만 정의한다.
+
+cooldown:
+  after_loss_minutes: 30
+  after_trade_minutes: 10
+
+safety:
+  stop_on_consecutive_losses: 3   # 연속으로 이만큼 잃으면 그날은 새로 사지 않는다 (0 = 끔)
+  stop_on_api_error: true         # 가격 조회가 연속으로 실패하면 새로 사는 것을 잠시 쉰다
+  api_error_limit: 5              # 연속 실패 횟수
+  api_error_pause_minutes: 10     # 마지막 실패 뒤 이만큼 지나야 다시 산다
