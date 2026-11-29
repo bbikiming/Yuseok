@@ -21,18 +21,13 @@ puddle:
   ma_period: 5
   # 점수 조건 가중치 (합계 대비 비율로 0~100 환산). 필수 조건 C1·C2 는 별도.
   weights: {C4: 25, C5: 25, C6: 25, BULL: 25}
-  # 아래 두 항목은 과거 데이터가 없어 백테스트에서는 쓰지 않는다 (실시간 수집 후 적용).
-  require_orderbook_stable: true
 
 entry:
   min_puddle_score: 70
-  min_ai_score: 0.58
-  allow_without_ai: true
 
 # 청산 기준은 여기 한 곳에서만 정의한다 (risk.yaml 의 중복 정의는 제거).
 exit:
-  take_profit_1_rate: 0.005   # 부분 익절/알림용. 백테스트는 take_profit_2_rate 를 목표가로 쓴다.
-  take_profit_2_rate: 0.009
+  take_profit_2_rate: 0.009   # 목표가
   stop_loss_rate: -0.005
   max_hold_minutes: 15
 
@@ -42,6 +37,14 @@ costs:
   sell_tax_rate_stock: 0.0020   # 주식 매도 거래세
   sell_tax_rate_etf: 0.0        # ETF/ETN 은 거래세 면제
   slippage_ticks: 1             # 시장가 체결 시 편도 1틱 불리하게
+
+# 지수 대용 종목이 급락 중이면 새로 사지 않는다 (실시간 감시와 현재 설정 백테스트에 적용).
+# 시장 전체가 내리는 날의 급락 매수는 반등보다 추가 하락을 만나기 쉽다.
+market_guard:
+  enabled: true
+  proxy: "KR:069500"          # KODEX 200. 실시간에서는 가격만 조회하고 사지 않는다.
+  lookback_minutes: 5
+  min_return: -0.005          # 5분 동안 이보다 더 빠졌으면 급락으로 본다
 
 # 거래 시간 (KST). 종가 단일가(15:20~) 전에 모두 청산한다.
 session:

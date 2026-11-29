@@ -20,6 +20,10 @@ _GROUPS = {
 
 
 def group_of(path: str) -> str:
+    if path.startswith("/api/v1/stocks"):
+        return "STOCK"                 # /stocks, /stocks/{symbol}/warnings
+    if path.startswith("/api/v1/market-calendar"):
+        return "MARKET_INFO"
     return _GROUPS.get(path, "OTHER")
 
 

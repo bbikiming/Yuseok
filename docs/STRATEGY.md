@@ -29,7 +29,7 @@
 | C4 | 반등 1분봉 거래량 > 직전 평균 (거래량 회복) | `require_volume_recovery` |
 | C5 | 현재가 ≥ 1분봉 단기 MA(예: 5MA) | MA 기간 |
 | C6 | 현재가 > 직전 1~3분 고점 (단기 돌파) | lookback 분 |
-| C7 | 스프레드율 ≤ 임계 | `require_orderbook_stable`, max_spread_rate |
+| C7 | 스프레드율 ≤ 임계 | `realtime.max_spread_rate` (실시간 진입 시 확인) |
 | C8 | 매도호가 체결 비중 증가 (적극 매수) | trades 분석 |
 | C9 | 지수 대용 종목이 급락 중 아님 | 대용 종목(예: KODEX 200) |
 | C10 | 장 시작 직후/마감 직전 아님 | 세션 시작+M분 ~ 종료-M분 |
@@ -57,7 +57,7 @@ score = Σ(만족한 Cn 가중치)  →  0~100 정규화
 ```
 - 가중치는 `strategy.yaml` 로 외부화(튜닝 대상). 초기값은 균등 후 데이터로 조정.
 - `entry.min_puddle_score` 이상 + 제외조건 없음 → 진입 후보.
-- AI 점수(`ai_score`)는 별도(§AI). `entry.min_ai_score` 미만이면 SKIP(allow_without_ai=false 시).
+- AI 점수(`ai_score`)는 별도(§AI). 아직 구현하지 않았고 관련 설정 키도 두지 않는다 (읽히지 않는 설정은 지웠다).
 
 ## 청산 룰 (Exit) — paper/실거래 공통
 진입가 기준 비율(`exit.*`):

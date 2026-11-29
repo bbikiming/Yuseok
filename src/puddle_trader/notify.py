@@ -206,7 +206,10 @@ class Notifier:
 
     def submit(self, kind: str, title: str, body: str,
                link: str | list[str] | None = None) -> bool:
-        """kind: entry / exit. 설정에서 꺼 둔 종류이거나 알림이 꺼져 있으면 보내지 않는다."""
+        """kind: entry / exit / alert. 설정에서 꺼 둔 종류이거나 알림이 꺼져 있으면 보내지 않는다.
+
+        alert(스스로 멈췄을 때 등 사람이 알아야 하는 일)는 종류별로 끌 수 없다.
+        """
         cfg = self.config()
         if not cfg.ready or (kind == "entry" and not cfg.on_entry) \
                 or (kind == "exit" and not cfg.on_exit):

@@ -75,5 +75,6 @@ ruff check .            # 린트 (dev 설치 시)
 
 ## 7. 기본 안전장치 (반드시 유지)
 - 기본 모드는 `paper` (config/risk.yaml: `mode.default: paper`).
-- 실주문은 `allow_manual_order` / `allow_auto_order` 를 명시적으로 켜기 전까지 차단.
+- 실주문 코드는 없고, 실주문을 켜는 설정도 두지 않는다 (읽히지 않던 `allow_manual_order` 등은 지웠다).
+- 하루 손실 한도·연속 손실 정지 등은 엔진이 강제한다 → [SAFETY.md](SAFETY.md)
 - 충분한 가상매매 검증(PRD §18.3) 전에는 manual/auto 로 올리지 않는다.

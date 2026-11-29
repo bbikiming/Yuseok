@@ -9,12 +9,13 @@
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from ..bars import Bar
 from ..costs import CostModel, ceil_to_tick, floor_to_tick
+from ..risk import DayGuard, GuardParams, fingerprint
 from ..strategy.detector import DetectorParams, evaluate
 
 
@@ -65,9 +66,13 @@ class LimitParams:
     max_daily_entries: int = 5
     after_loss_minutes: int = 30
     after_trade_minutes: int = 10
+    # 하루 손실 한도·연속 손실 정지·API 오류 정지 (risk.GuardParams). 기본은 꺼짐.
+    guard: GuardParams = field(default_factory=GuardParams)
 
     @classmethod
-    def from_config(cls, risk_cfg: dict[str, Any] | None) -> LimitParams:
+    def from_config(cls, risk_cfg: dict[str, Any] | None,
+                    strategy_cfg: dict[str, Any] | None = None) -> LimitParams:
+        """strategy_cfg 를 함께 주면 안전 한도(guard)도 설정에서 읽는다."""
         r = risk_cfg or {}
         cap, cd = r.get("capital", {}), r.get("cooldown", {})
         return cls(
@@ -75,6 +80,8 @@ class LimitParams:
             max_daily_entries=int(cap.get("max_daily_entries", 5)),
             after_loss_minutes=int(cd.get("after_loss_minutes", 30)),
             after_trade_minutes=int(cd.get("after_trade_minutes", 10)),
+            guard=(GuardParams.from_config(r, strategy_cfg) if strategy_cfg is not None
+                   else GuardParams()),
         )
 
 
@@ -86,11 +93,56 @@ class MarketFilter:
     min_return: float = -0.005       # lookback 수익률이 이보다 낮으면 급락으로 본다
 
     def blocks(self, ts: datetime) -> bool:
-        now = self.closes.get(ts)
-        past = self.closes.get(ts - timedelta(minutes=self.lookback_minutes))
-        if now is None or past is None or past <= 0:
-            return False             # 데이터 없으면 판단 보류(차단하지 않음)
-        return now / past - 1 < self.min_return
+        return market_drop(self.closes.get(ts),
+                           self.closes.get(ts - timedelta(minutes=self.lookback_minutes)),
+                           self.min_return)
+
+    @classmethod
+    def params_from_config(cls, strategy_cfg: dict[str, Any] | None) -> dict[str, Any] | None:
+        """strategy.yaml 의 market_guard. 꺼져 있으면 None."""
+        g = (strategy_cfg or {}).get("market_guard") or {}
+        if not g.get("enabled", False) or not g.get("proxy"):
+            return None
+        return {"proxy": str(g["proxy"]), "lookback_minutes": int(g.get("lookback_minutes", 5)),
+                "min_return": float(g.get("min_return", -0.005))}
+
+
+def market_drop(now: float | None, past: float | None, min_return: float) -> bool:
+    """지수 대용 종목이 급락 중인가. 실시간 감시와 백테스트가 같은 기준을 쓴다.
+
+    now: 판단 시점의 가격, past: lookback 전의 가격. 값이 없으면 판단을 보류한다(막지 않음).
+    """
+    if now is None or past is None or past <= 0:
+        return False
+    return now / past - 1 < min_return
+
+
+def params_fingerprint(det: DetectorParams, ex: ExitParams, session: SessionParams,
+                       limits: LimitParams, costs_cfg: dict[str, Any] | None,
+                       market_guard: dict[str, Any] | None) -> str:
+    """거래를 고르고 손익을 정하는 값들의 지문 (risk.fingerprint).
+
+    한도는 설정값 그대로가 아니라 실제로 적용되는 값을 넣는다. 예를 들어 1회 금액만 바꿨고
+    그것이 하루 손실 한도를 바꾸지 않았다면, 같은 규칙으로 본다.
+    """
+    rules = {
+        "max_symbol_entries_per_day": limits.max_symbol_entries_per_day,
+        "max_daily_entries": limits.max_daily_entries,
+        "after_loss_minutes": limits.after_loss_minutes,
+        "after_trade_minutes": limits.after_trade_minutes,
+        "daily_loss_rate": limits.guard.daily_loss_rate(ex.stop_loss_rate),
+        "max_consecutive_losses": limits.guard.max_consecutive_losses,
+    }
+    return fingerprint(det, ex, session, rules, costs_cfg or {}, market_guard or {})
+
+
+def config_fingerprint(strategy_cfg: dict[str, Any] | None,
+                       risk_cfg: dict[str, Any] | None) -> str:
+    """지금 설정 파일 그대로의 지문. 연습 매매가 어떤 설정으로 한 것인지 가리는 데 쓴다."""
+    return params_fingerprint(
+        DetectorParams.from_config(strategy_cfg), ExitParams.from_config(strategy_cfg),
+        SessionParams.from_config(strategy_cfg), LimitParams.from_config(risk_cfg, strategy_cfg),
+        (strategy_cfg or {}).get("costs"), MarketFilter.params_from_config(strategy_cfg))
 
 
 @dataclass
@@ -200,16 +252,38 @@ def simulate_day(
     return trades
 
 
+def apply_day_limits(trades: list[Trade], limits: LimitParams,
+                     stop_loss_rate: float = -0.005) -> list[Trade]:
+    """전 종목을 합쳐 하루 단위 한도를 적용한다: 진입 횟수, 손실 한도, 연속 손실.
+
+    진입 순서대로 보면서, 그 진입 시각 전에 이미 끝난 거래만으로 한도를 판단한다
+    (실시간 감시가 아는 정보와 같다). 한도에 닿은 뒤의 진입은 버린다.
+    """
+    by_day: dict[str, list[Trade]] = {}
+    for t in sorted(trades, key=lambda t: t.entry_time):
+        by_day.setdefault(t.entry_time[:10], []).append(t)
+    kept: list[Trade] = []
+    for day_trades in by_day.values():
+        guard = DayGuard(limits.guard, stop_loss_rate)
+        entered = 0
+        waiting: list[tuple[datetime, Trade]] = []       # 아직 반영하지 않은 (끝난 시각, 거래)
+        for t in day_trades:
+            entry = datetime.fromisoformat(t.entry_time)
+            waiting.sort(key=lambda x: x[0])
+            while waiting and waiting[0][0] <= entry:
+                guard.record(waiting.pop(0)[1].net_rate)
+            if entered >= limits.max_daily_entries or guard.halted():
+                continue
+            entered += 1
+            kept.append(t)
+            # 청산은 그 봉 안에서 일어난다. 봉이 끝난 시각부터 알 수 있다고 본다.
+            waiting.append((datetime.fromisoformat(t.exit_time) + timedelta(minutes=1), t))
+    return kept
+
+
 def apply_daily_cap(trades: list[Trade], max_daily_entries: int) -> list[Trade]:
     """전 종목 합산 하루 진입 횟수 제한: 그날 먼저 진입한 순서대로 남긴다."""
-    kept: list[Trade] = []
-    per_day: dict[str, int] = {}
-    for t in sorted(trades, key=lambda t: t.entry_time):
-        d = t.entry_time[:10]
-        if per_day.get(d, 0) < max_daily_entries:
-            per_day[d] = per_day.get(d, 0) + 1
-            kept.append(t)
-    return kept
+    return apply_day_limits(trades, LimitParams(max_daily_entries=max_daily_entries))
 
 
 def run(
@@ -232,4 +306,4 @@ def run(
             trades.extend(
                 simulate_day(sid, bars, det, ex, session, costs[sid], limits, market_filter)
             )
-    return apply_daily_cap(trades, limits.max_daily_entries)
+    return apply_day_limits(trades, limits, ex.stop_loss_rate)

@@ -16,7 +16,7 @@ from urllib.parse import quote
 from .. import favorites
 from .. import notify as notify_mod
 from ..api.client import TossApiError, TossClient
-from ..api.endpoints import Account, MarketData, StockInfo
+from ..api.endpoints import Account, MarketData, MarketInfo, StockInfo
 from ..backtest import engine, runner
 from ..bars import from_api
 from ..collect.backfill import backfill_many
@@ -24,7 +24,7 @@ from ..config import AppConfig, Credentials, credentials_present
 from ..db import init_db
 from ..db import repository as repo
 from ..db.database import connect
-from ..realtime.scanner import Scanner, SymbolSpec
+from ..realtime.scanner import Scanner, SymbolSpec, load_day_state
 from ..strategy.detector import DetectorParams
 from . import service
 from .access import lan_addresses, outside_url
@@ -264,8 +264,15 @@ class UiApp:
             DetectorParams.from_config(cfg.strategy),
             engine.ExitParams.from_config(cfg.strategy),
             engine.SessionParams.from_config(cfg.strategy),
-            engine.LimitParams.from_config(cfg.risk),
+            engine.LimitParams.from_config(cfg.risk, cfg.strategy),
             cfg.strategy.get("costs"), conn=conn, now_fn=now_fn,
+            warnings_fn=StockInfo(client).warnings,
+            calendar_fn=MarketInfo(client).calendar_kr,
+            # 데모의 가상 시세에는 지수 대용 종목이 없다
+            market_guard=(None if self.demo
+                          else engine.MarketFilter.params_from_config(cfg.strategy)),
+            order_amount=service.order_amount(cfg),
+            config_hash=engine.config_fingerprint(cfg.strategy, cfg.risk),
             workers=int(rt.get("workers", 8)), prefilter=bool(rt.get("prefilter", True)),
             prefilter_ratio=float(rt.get("prefilter_ratio", 0.7)),
             max_spread_rate=float(rt.get("max_spread_rate", 0.004)),
@@ -283,6 +290,16 @@ class UiApp:
         def on_event(kind: str, obj: Any) -> None:
             if kind == "error":
                 task.set(message=f"증권사 응답이 불안정해요 ({getattr(obj, 'code', '오류')})")
+                return
+            if kind == "recovered":
+                self._event("꺼져 있던 사이의 연습 매매: " + service.recovered_text(obj))
+                return
+            if kind == "halt":         # 스스로 멈췄다. 사람이 알아야 하므로 알림을 보낸다
+                self._event(service.HALT_TEXT.get(obj, "새로 사는 것을 멈췄어요"))
+                self.notifier.submit("alert", *service.halt_notice(obj))
+                return
+            if kind == "resume":
+                self._event("다시 신호를 기다려요")
                 return
             task.set(message=f"종목 {len(specs)}개를 지켜보는 중")
             try:      # 알림은 뒤에서 나간다. 문구를 만들다 실패해도 감시는 계속한다
@@ -410,7 +427,22 @@ class UiApp:
         now = self.now_fn()
         open_ = datetime.combine(now.date(), ses.open, tzinfo=now.tzinfo)
         close = datetime.combine(now.date(), ses.close, tzinfo=now.tzinfo)
-        return now.weekday() < 5 and open_ <= now < close
+        return now.weekday() < 5 and open_ <= now < close and not self.holiday()
+
+    def holiday(self) -> bool:
+        """오늘이 휴장일로 확인됐는가 (감시 중일 때만 안다)."""
+        scanner = self._scanner
+        return scanner is not None and scanner.holiday(self.now_fn().date())
+
+    def guard_usage(self, conn, cfg: AppConfig) -> dict[str, Any]:
+        """오늘 안전 한도를 얼마나 썼는지. 감시 중이 아니면 연습 매매 기록에서 계산한다."""
+        now = self.now_fn()
+        scanner = self._scanner
+        if scanner is not None:
+            return scanner.guard_status(now)
+        limits = engine.LimitParams.from_config(cfg.risk, cfg.strategy)
+        sl = engine.ExitParams.from_config(cfg.strategy).stop_loss_rate
+        return load_day_state(conn, now.date(), limits, sl).guard.usage()
 
     def session_events(self) -> list[dict[str, str]]:
         return list(self._session_events)
@@ -478,7 +510,7 @@ def run_verdict(conn, cfg: AppConfig) -> dict[str, Any]:
         DetectorParams.from_config(cfg.strategy),
         engine.ExitParams.from_config(cfg.strategy),
         engine.SessionParams.from_config(cfg.strategy),
-        engine.LimitParams.from_config(cfg.risk),
+        engine.LimitParams.from_config(cfg.risk, cfg.strategy),
         cfg.strategy.get("backtest"),
     )
     out_groups: dict[str, Any] = {}

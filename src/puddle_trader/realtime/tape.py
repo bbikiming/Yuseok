@@ -26,6 +26,15 @@ class PriceTape:
         q = self._data.get(symbol)
         return q[-1][1] if q else None
 
+    def at(self, symbol: str, ts: datetime) -> float | None:
+        """ts 시점의 가격: 그 시각 이전의 마지막 표본. 그때의 표본이 없으면 None."""
+        found = None
+        for when, price in self._data.get(symbol) or ():
+            if when > ts:
+                break
+            found = price
+        return found
+
     def covered(self, symbol: str, now: datetime) -> bool:
         """테이프가 창 전체를 덮는가. 덮지 못하면 하락 여부를 판단할 수 없다(워밍업 중)."""
         q = self._data.get(symbol)

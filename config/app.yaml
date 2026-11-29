@@ -18,6 +18,8 @@ api:
   rate_limits_per_second:
     MARKET_DATA: 8
     MARKET_DATA_CHART: 8
+    STOCK: 5                # 종목 정보·매수 유의사항
+    MARKET_INFO: 2          # 장 운영 일정
   # 쉬는 연결을 유지하는 시간(초). httpx 기본 5초는 분 마감마다 새 TLS 연결을 맺게 만든다.
   keepalive_seconds: 30
   max_connections: 20

@@ -10,9 +10,9 @@ import sqlite3
 from datetime import date, datetime
 from typing import Any
 
-from .. import notify
-from ..backtest import metrics
-from ..config import AppConfig
+from .. import notify, risk
+from ..backtest import engine, metrics
+from ..config import AppConfig, pending_overrides
 from ..costs import CostModel, ceil_to_tick, floor_to_tick
 from ..db import repository as repo
 
@@ -27,6 +27,8 @@ def order_amount(cfg: AppConfig) -> float:
 
 
 def quantity(cfg: AppConfig, entry_price: float) -> int:
+    """예시 금액 계산용 수량 (최소 1주). 실제 연습 매수는 스캐너가 정한 수량을 기록해 두고 쓴다.
+    스캐너는 한 주가 1회 금액보다 비싸면 사지 않는다."""
     return max(1, int(order_amount(cfg) // entry_price)) if entry_price > 0 else 0
 
 
@@ -88,21 +90,63 @@ RESULT_TEXT = {
     "LOSS": "손절로 팔았어요",
     "TIMEOUT": "시간이 다 돼서 팔았어요",
     "WEAK_WIN": "시간이 다 돼서 팔았어요",
+    "INVALID": "결과를 확인하지 못했어요",
 }
+
+# ---- 안전 한도 ----------------------------------------------------------------
+HALT_TEXT = {
+    risk.DAILY_LOSS: "오늘 손실 한도에 닿아서, 오늘은 더 사지 않아요",
+    risk.CONSECUTIVE_LOSSES: "연속으로 잃어서, 오늘은 더 사지 않아요",
+    risk.API_ERRORS: "증권사 응답이 불안정해서, 잠시 새로 사지 않아요",
+}
+
+
+def halt_notice(reason: str) -> tuple[str, str]:
+    """새 진입을 스스로 멈췄을 때의 알림 (제목, 본문)."""
+    text = HALT_TEXT.get(reason, "새로 사는 것을 멈췄어요")
+    if reason == risk.API_ERRORS:
+        return ("[확인 필요] 새로 사는 것을 잠시 멈췄어요",
+                f"{text}. 들고 있는 연습 매매는 계속 지켜봅니다. 인터넷 연결을 확인해 주세요.")
+    return ("[조치 불필요] 오늘은 더 사지 않아요",
+            f"{text}. 들고 있는 연습 매매는 규칙대로 팝니다. 내일 장에 다시 시작해요.")
+
+
+def recovered_text(counts: dict[str, int]) -> str:
+    """꺼져 있던 사이의 연습 매매를 어떻게 정리했는지 한 문장으로."""
+    parts = []
+    if counts.get("closed"):
+        parts.append(f"{counts['closed']}건은 지난 가격 기록으로 결과를 확정했어요")
+    if counts.get("resumed"):
+        parts.append(f"{counts['resumed']}건은 이어서 지켜봐요")
+    if counts.get("invalid"):
+        parts.append(f"{counts['invalid']}건은 결과를 확인하지 못했어요")
+    if counts.get("pending"):
+        parts.append(f"{counts['pending']}건은 다음에 다시 확인해요")
+    return ", ".join(parts)
+
+
+def guard_summary(cfg: AppConfig, usage: dict[str, Any]) -> dict[str, Any]:
+    """홈에 보여줄 '오늘 안전 한도': 얼마나 썼는지와, 멈췄다면 그 이유."""
+    out = dict(usage)
+    out["text"] = HALT_TEXT.get(usage.get("halted") or "", "")
+    limits = engine.LimitParams.from_config(cfg.risk, cfg.strategy)
+    rate = limits.guard.daily_loss_rate(engine.ExitParams.from_config(cfg.strategy).stop_loss_rate)
+    out["loss_limit_krw"] = round(rate * order_amount(cfg)) if rate else None
+    return out
 
 
 # ---- 휴대폰 알림 --------------------------------------------------------------
 def entry_notice(cfg: AppConfig, pos: Any, demo: bool = False) -> tuple[str, str]:
     """연습으로 샀을 때 보낼 알림 (제목, 본문). pos 는 스캐너의 Position."""
     name = pos.spec.name or pos.spec.code
-    return notify.entry_message(name, pos.entry_price, quantity(cfg, pos.entry_price),
-                                pos.tp, pos.sl, pos.deadline, demo)
+    qty = getattr(pos, "qty", None) or quantity(cfg, pos.entry_price)
+    return notify.entry_message(name, pos.entry_price, qty, pos.tp, pos.sl, pos.deadline, demo)
 
 
 def exit_notice(cfg: AppConfig, spec: Any, trade: Any, demo: bool = False) -> tuple[str, str]:
     """연습 매매가 끝났을 때 보낼 알림. 금액은 화면과 같은 방식(수수료·세금 뺀 값)으로 계산한다."""
     cost = CostModel.from_config(cfg.strategy.get("costs"), spec.security_type)
-    qty = quantity(cfg, trade.entry_price)
+    qty = getattr(trade, "qty", None) or quantity(cfg, trade.entry_price)
     net = amounts(cost, trade.entry_price, trade.exit_price, qty)["net"]
     return notify.exit_message(spec.name or spec.code, trade.result, trade.entry_price,
                                trade.exit_price, qty, net, demo)
@@ -130,23 +174,27 @@ def _trade_row(cfg: AppConfig, meta: dict[str, dict[str, Any]], r: sqlite3.Row) 
     m = meta.get(r["symbol_id"], {"name": r["symbol_id"], "security_type": None})
     cost = CostModel.from_config(cfg.strategy.get("costs"), m["security_type"])
     entry = float(r["entry_price"])
-    qty = quantity(cfg, entry)
+    qty = int(r["qty"]) if r["qty"] else quantity(cfg, entry)   # 옛 기록에는 수량이 없다
     row: dict[str, Any] = {
         "signal_id": r["signal_id"], "symbol_id": r["symbol_id"], "name": m["name"],
         "entry_time": r["entry_time"], "entry_price": entry, "qty": qty,
         "tp": r["tp2_price"], "sl": r["sl_price"],
         "exit_time": r["exit_time"], "exit_price": r["exit_price"], "result": r["result"],
         "open": r["exit_time"] is None,
+        # 프로그램이 꺼져 있었고 그때의 가격 기록도 구하지 못해 결과를 알 수 없는 매매
+        "invalid": r["exit_time"] is not None and r["exit_price"] is None,
     }
     if r["exit_price"] is not None:
         row["amounts"] = amounts(cost, entry, float(r["exit_price"]), qty)
+    if r["exit_time"] is not None:
         row["result_text"] = RESULT_TEXT.get(r["result"], r["result"])
     return row
 
 
 _TRADE_SQL = (
     "SELECT p.signal_id, s.symbol_id, p.entry_time, p.entry_price, p.tp2_price, p.sl_price, "
-    "p.exit_time, p.exit_price, p.result FROM paper_trades p JOIN signals s ON s.id = p.signal_id "
+    "p.exit_time, p.exit_price, p.result, p.qty "
+    "FROM paper_trades p JOIN signals s ON s.id = p.signal_id "
 )
 
 
@@ -154,11 +202,12 @@ def history(conn: sqlite3.Connection, cfg: AppConfig, limit: int = 200) -> dict[
     meta = _symbol_meta(conn)
     rows = conn.execute(_TRADE_SQL + "ORDER BY p.entry_time DESC LIMIT ?", (limit,)).fetchall()
     trades = [_trade_row(cfg, meta, r) for r in rows]
-    closed = [t for t in trades if not t["open"]]
+    closed = [t for t in trades if "amounts" in t]
     nets = [t["amounts"]["net"] for t in closed]
     return {
         "trades": trades,
         "summary": {
+            "invalid": sum(1 for t in trades if t["invalid"]),
             "closed": len(closed),
             "wins": sum(1 for t in closed if t["result"] == "WIN"),
             "losses": sum(1 for t in closed if t["result"] == "LOSS"),
@@ -215,12 +264,20 @@ def coverage(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def paper_stats(conn: sqlite3.Connection, cfg: AppConfig) -> dict[str, Any]:
-    """연습 매매 기록의 통과 여부 (백테스트와 같은 기준)."""
-    rows = conn.execute("SELECT pnl_rate, result FROM paper_trades WHERE exit_time IS NOT NULL "
-                        "ORDER BY exit_time").fetchall()
-    m = metrics.summarize([float(r["pnl_rate"] or 0.0) for r in rows], [r["result"] for r in rows])
+    """연습 매매 기록의 통과 여부 (백테스트와 같은 기준).
+
+    지금 설정으로 한 거래만 센다. 설정을 바꾸기 전의 거래(other)와 결과를 확인하지 못한
+    거래(invalid)는 건수만 따로 알려 준다. 서로 다른 규칙의 성적을 섞으면 판정이 뜻을 잃는다.
+    """
+    current = engine.config_fingerprint(cfg.strategy, cfg.risk)
+    rows = conn.execute("SELECT pnl_rate, result, config_hash FROM paper_trades "
+                        "WHERE exit_time IS NOT NULL ORDER BY exit_time").fetchall()
+    valid = [r for r in rows if r["pnl_rate"] is not None and r["result"] != "INVALID"]
+    mine = [r for r in valid if r["config_hash"] == current]
+    m = metrics.summarize([float(r["pnl_rate"]) for r in mine], [r["result"] for r in mine])
     ok, reasons = metrics.passes(m, NEED_PAPER_TRADES)
-    return {"n": m["n"], "need": NEED_PAPER_TRADES, "passed": ok, "reasons": reasons}
+    return {"n": m["n"], "need": NEED_PAPER_TRADES, "passed": ok, "reasons": reasons,
+            "other": len(valid) - len(mine), "invalid": len(rows) - len(valid)}
 
 
 def today_events(conn: sqlite3.Connection, cfg: AppConfig, today: date) -> list[dict[str, str]]:
@@ -233,11 +290,15 @@ def today_events(conn: sqlite3.Connection, cfg: AppConfig, today: date) -> list[
         t = _trade_row(cfg, meta, r)
         events.append({"at": t["entry_time"], "time": t["entry_time"][11:16],
                        "signal_id": t["signal_id"], "text": f"{t['name']} · 연습으로 샀어요"})
-        if not t["open"]:
+        if "amounts" in t:
             net = f"{t['amounts']['net']:+,}".replace("-", "−")
             events.append({"at": t["exit_time"], "time": t["exit_time"][11:16],
                            "signal_id": t["signal_id"],
                            "text": f"{t['name']} · {t['result_text']} ({net}원)"})
+        elif t["invalid"]:
+            events.append({"at": t["exit_time"], "time": t["exit_time"][11:16],
+                           "signal_id": t["signal_id"],
+                           "text": f"{t['name']} · {t['result_text']}"})
     return sorted(events, key=lambda e: e["at"], reverse=True)
 
 
@@ -266,7 +327,8 @@ def journey(*, connected: bool, has_keys: bool, cover_days: int, verdict: str | 
         "지난 가격 기록을 모았어요" if cover_days >= NEED_DAYS
         else f"지난 가격 기록 {cover_days}일치 / {NEED_DAYS}일치 필요",
         verdict_text,
-        f"연습 매매 {paper.get('n', 0)}번 / {NEED_PAPER_TRADES}번 필요",
+        f"연습 매매 {paper.get('n', 0)}번 / {NEED_PAPER_TRADES}번 필요"
+        + (f" (설정을 바꾸기 전 {paper['other']}번은 따로 세요)" if paper.get("other") else ""),
         "연습 결과가 기준을 넘으면 열려요 (아직 준비 중인 기능)",
     ]
     if demo:
@@ -300,6 +362,58 @@ SETTING_FIELDS = {
 _SETTING_DEFAULTS = {"order_amount": 300_000, "max_daily_entries": 5, "take_profit_rate": 0.009,
                      "stop_loss_rate": -0.005, "max_hold_minutes": 15, "commission_rate": 0.00015,
                      "sell_tax_rate_stock": 0.0020}
+
+
+# 이 방향으로 바꾸면 잃을 수 있는 돈이 커진다 (+1: 값을 올릴 때, -1: 값을 내릴 때).
+# 이런 변경은 바로 적용하지 않고 다음 거래일부터 적용한다. 손실 중에 한도를 넓히는 것이
+# 가장 흔한 실수이기 때문이다. 조이는 변경은 바로 적용한다.
+LOOSEN_DIRECTION = {"order_amount": 1, "max_daily_entries": 1, "stop_loss_rate": -1}
+# 비용은 기본 설정 파일의 값 아래로 내릴 수 없다 (비용을 낮추면 결과가 실제보다 좋아 보인다).
+COST_FIELDS = ("commission_rate", "sell_tax_rate_stock")
+SETTING_LABELS = {
+    "order_amount": "한 번에 살 금액", "max_daily_entries": "하루 최대 횟수",
+    "take_profit_rate": "목표", "stop_loss_rate": "손절", "max_hold_minutes": "최대 보유 시간",
+    "commission_rate": "수수료", "sell_tax_rate_stock": "주식 거래세",
+}
+
+
+def settings_plan(values: dict[str, Any], current: dict[str, float],
+                  base: dict[str, float] | None = None) -> dict[str, Any]:
+    """받은 값을 '바로 적용할 것(now)'과 '다음 거래일부터 적용할 것(later)'으로 나눈다.
+
+    base: 기본 설정 파일의 값. 주면 비용 항목을 그 아래로 내리는 요청을 거부한다.
+    """
+    now_values: dict[str, Any] = {}
+    later_values: dict[str, Any] = {}
+    for name, raw in values.items():
+        if not settings_patch({name: raw}, current):      # 검증 + 안 바뀐 값 건너뛰기
+            continue
+        value = float(raw)
+        if base is not None and name in COST_FIELDS and value < base[name] - 1e-12:
+            raise ValueError(f"{SETTING_LABELS[name]}({name}): 기본 설정보다 낮출 수 없어요. "
+                             "실제 요율이 더 낮다면 config/strategy.yaml 을 직접 고쳐 주세요")
+        direction = LOOSEN_DIRECTION.get(name, 0)
+        if (value - current[name]) * direction > 0:
+            later_values[name] = raw
+        else:
+            now_values[name] = raw
+    return {"now": settings_patch(now_values, current),
+            "later": settings_patch(later_values, current),
+            "later_fields": list(later_values)}
+
+
+def pending_settings() -> list[dict[str, Any]]:
+    """아직 적용되지 않은(다음 거래일을 기다리는) 설정 변경들."""
+    out = []
+    for item in pending_overrides():
+        for name, (path, _lo, _hi, _is_int) in SETTING_FIELDS.items():
+            node: Any = item["patch"]
+            for key in path:
+                node = node.get(key) if isinstance(node, dict) else None
+            if isinstance(node, (int, float)):
+                out.append({"name": name, "label": SETTING_LABELS[name], "value": node,
+                            "from": item["from"]})
+    return out
 
 
 def read_settings(cfg: AppConfig) -> dict[str, float]:

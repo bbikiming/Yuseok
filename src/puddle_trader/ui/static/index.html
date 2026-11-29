@@ -507,6 +507,12 @@ function viewHome() {
     sub = s.remote ? "키는 컴퓨터에서 넣어 주세요. 연결해도 실제 주문은 나가지 않아요."
       : "연결해도 실제 주문은 나가지 않아요. 지금은 연습만 합니다.";
     cta = s.remote ? "" : `<a class="btn primary" href="#/settings">연결하러 가기</a>`;
+  } else if (running && s.holiday) {
+    title = "오늘은 장이 쉬는 날이에요";
+    sub = "다음 거래일에 장이 열리면 다시 지켜봅니다. 켜 둔 채로 두면 돼요.";
+  } else if (running && s.in_session && s.guard.halted) {
+    title = "지금은 새로 사지 않아요";
+    sub = `${s.guard.text}. 들고 있는 연습 매매는 규칙대로 팝니다. 따로 하실 일은 없어요.`;
   } else if (running && s.in_session) {
     title = "지금은 연습 중이에요";
     sub = "실제 돈은 쓰지 않습니다. 신호가 오면 연습으로 사고팔면서 결과만 기록해요.";
@@ -536,6 +542,12 @@ ${tracker(p)}
 <p class="note">둘 다 안 닿으면 <b>${hm(p.deadline)}</b>에 그때 가격으로 팝니다. <a href="#/signal/${encodeURIComponent(p.signal_id)}">왜 샀는지 보기</a></p>`;
   }).join("<hr>")
     : `<p class="sub">진행 중인 연습 매매가 없어요. 신호가 오면 여기에 나타납니다.</p>`;
+  const g = s.guard, used = g.loss_used == null ? null : Math.round(g.loss_used * 100);
+  const guardLine = `<p class="note small num${g.halted ? " warn" : ""}"><b>오늘 안전 한도</b> · ` +
+    (used == null ? "" : `손실 한도의 ${used}% 사용${g.loss_limit_krw ? ` (한도 약 ${price(g.loss_limit_krw)}원)` : ""} · `) +
+    (g.streak_limit ? `연속으로 잃은 횟수 ${g.streak} / ${g.streak_limit}번 · ` : "") +
+    `오늘 산 횟수 ${s.counts.signals_today}번. ` +
+    (g.halted ? `${esc(g.text)}.` : "한도에 닿으면 그날은 새로 사지 않아요.") + `</p>`;
   const events = s.events.length ? `<ul class="events">` + s.events.map((e) =>
     `<li><time class="num">${esc(e.time)}</time><span>${esc(e.text)}</span></li>`).join("") + "</ul>"
     : `<p class="sub">아직 아무 일도 없었어요.</p>`;
@@ -546,7 +558,7 @@ ${tracker(p)}
 <div class="stat"><div>진행 중인 매매</div><div>${s.counts.open}건</div></div></div></section>
 <section class="card"><div class="between"><h2>실전까지 5단계 중 ${cur ? cur.n : 5}단계</h2>
 <span class="small sub">앞 단계를 통과해야 다음이 열려요</span></div><ol class="steps">${steps}</ol></section>
-<div class="row"><section class="card w3"><h2>지금 진행 중인 연습 매매</h2>${pos}</section>
+<div class="row"><section class="card w3"><h2>지금 진행 중인 연습 매매</h2>${pos}${guardLine}</section>
 <section class="card w2"><h2>한 번 거래하면 얼마가 오가나요</h2>${economicsCard(s.economics, "STOCK")}</section></div>
 <section class="card"><h2>오늘 있었던 일</h2>${events}</section>`;
 }
@@ -712,11 +724,18 @@ async function viewHistory() {
 <span class="sub">${s.closed < NEED ? `${NEED}번이 쌓여야 운과 실력을 구분할 수 있어요` : "판단할 만큼 쌓였어요"}</span></div>
 <div class="meter" role="img" aria-label="필요한 ${NEED}번 중 ${Math.min(s.closed, NEED)}번의 연습 매매가 끝났습니다"><div style="width:${Math.min(100, s.closed / NEED * 100)}%"></div></div>
 <p class="note num">한 번 목표가에 팔리면 약 ${signed(k.win)}, 한 번 손절하면 약 ${signed(k.loss)}이에요. 그래서 <b>10번 중 ${k.need_of_10}번은 목표가에 팔려야 본전</b>입니다.</p></section>
+${s.invalid ? `<p class="note">프로그램이 꺼져 있어서 결과를 확인하지 못한 매매가 <b class="num">${s.invalid}건</b> 있어요. 합계와 판정에는 넣지 않고, 건수로만 남겨 둡니다.</p>` : ""}
 <section class="card"><h2>전체 기록</h2>${tradeList(h.trades, "아직 기록이 없어요. 연습을 시작하면 여기에 쌓입니다.")}
 ${h.trades.length ? `<p class="small sub">종목을 누르면 왜 샀고 어떻게 끝났는지 볼 수 있어요.</p>` : ""}</section>`;
 }
 
 /* ---------- 설정 ---------- */
+function settingText(p) {
+  if (p.name === "order_amount") return `${price(p.value)}원`;
+  if (p.name === "max_daily_entries") return `${p.value}번`;
+  if (p.name === "stop_loss_rate") return `${+(Math.abs(p.value) * 100).toFixed(2)}% 아래`;
+  return String(p.value);
+}
 async function viewSettings() {
   const s = await api("/api/settings"), v = s.values, a = s.auth || {};
   const state = status.demo ? `<span class="chip">데모에서는 연결이 필요 없어요</span>`
@@ -829,7 +848,10 @@ ${f("max_hold_minutes", "최대 보유 시간", "이 시간이 지나면 그때 
 ${f("max_daily_entries", "하루 최대 횟수", "하루에 이 횟수까지만 삽니다", v.max_daily_entries, 1, "번")}
 ${f("commission", "수수료", "살 때·팔 때 각각. 증권사 수수료를 넣어 주세요", +(v.commission_rate * 100).toFixed(4), 0.001, "%")}
 ${f("tax", "주식 거래세", "주식을 팔 때 내는 세금 (ETF는 없음)", +(v.sell_tax_rate_stock * 100).toFixed(3), 0.01, "%")}
-<div style="flex:1 1 100%"><button class="btn primary">저장</button></div></form></section>
+<div style="flex:1 1 100%"><button class="btn primary">저장</button></div></form>
+<p class="small sub">금액·횟수를 늘리거나 손절을 넓히는 변경은 <b>다음 거래일부터</b> 적용돼요. 손실이 난 날에 한도를 넓히는 실수를 막기 위해서예요. 줄이는 변경은 바로 적용됩니다. 수수료·세금은 기본 설정보다 낮출 수 없어요.</p>
+${(s.pending || []).length ? `<p class="note num">적용을 기다리는 변경: ${s.pending.map((p) => `<b>${esc(p.label)}</b> ${settingText(p)} (${esc(p.from.slice(5).replace("-", "/"))}부터)`).join(", ")}
+<button type="button" class="btn small" data-act="pending-cancel" style="margin-left:8px">취소</button></p>` : ""}</section>
 <section class="card w2"><h2>이 설정이면 한 번 거래에</h2>${economicsCard(s.economics, "STOCK")}
 <p class="note">값을 바꾸고 저장하면 이 금액이 바로 다시 계산됩니다.</p></section></div>
 ${notifyCard}${phoneCard}${installCard}
@@ -868,6 +890,7 @@ document.addEventListener("click", (ev) => {
   else if (a === "side") toggleSide(b.dataset.tab);
   else if (a === "notify-test") act(async () => { const r = await api("/api/notify/test", {}); toast(r.message); });
   else if (a === "notify-newtopic") { if (confirm("주제 이름을 새로 만들까요? 휴대폰 앱에서도 새 이름으로 다시 구독해야 해요.")) act(() => api("/api/notify/save", {channel: "ntfy", new_topic: true}), "새 주제 이름을 만들었어요"); }
+  else if (a === "pending-cancel") act(() => api("/api/settings/pending/cancel", {}), "기다리던 변경을 취소했어요");
   else if (a === "phone-revoke") { if (confirm("기억한 휴대폰을 모두 끊을까요? 다시 들어오려면 접속 코드를 넣어야 해요.")) act(() => api("/api/phone/revoke", {}), "모두 끊었어요"); }
   else if (a === "sheet-open") openSheet();
   else if (a === "sheet-close") closeSheet();
@@ -888,10 +911,19 @@ document.addEventListener("submit", (ev) => {
     on_entry: form.elements.on_entry.checked, on_exit: form.elements.on_exit.checked}), "저장했어요");
   else if (kind === "outside") act(() => api("/api/phone/outside", {url: d.url}), d.url.trim() ? "바깥 주소를 저장했어요" : "바깥 주소를 껐어요");
   else if (kind === "creds") act(async () => { const r = await api("/api/credentials", d); toast(r.message); });
-  else if (kind === "settings") act(() => api("/api/settings", {
-    order_amount: d.order_amount, max_hold_minutes: d.max_hold_minutes, max_daily_entries: d.max_daily_entries,
-    take_profit_rate: d.tp / 100, stop_loss_rate: -Math.abs(d.sl) / 100,
-    commission_rate: d.commission / 100, sell_tax_rate_stock: d.tax / 100}), "저장했어요");
+  else if (kind === "settings") act(async () => {
+    const body = {order_amount: d.order_amount, max_hold_minutes: d.max_hold_minutes, max_daily_entries: d.max_daily_entries,
+      take_profit_rate: d.tp / 100, stop_loss_rate: -Math.abs(d.sl) / 100,
+      commission_rate: d.commission / 100, sell_tax_rate_stock: d.tax / 100};
+    let r = await api("/api/settings", body);
+    if (r.needs_confirm) {
+      // 한도를 넓히는 변경은 한 번 더 묻고, 다음 거래일부터 적용한다
+      const from = r.from.slice(5).replace("-", "/");
+      if (!confirm(`${r.fields.join(", ")}: 잃을 수 있는 돈이 커지는 변경이에요.\n바로 적용되지 않고 ${from}부터 적용됩니다. 계속할까요?`)) { toast("바꾸지 않았어요"); return; }
+      r = await api("/api/settings", {...body, confirm: true});
+    }
+    toast((r.pending || []).length ? "저장했어요. 넓히는 변경은 다음 거래일부터 적용돼요" : "저장했어요");
+  });
 });
 // 위쪽 메뉴 줄이 두 줄로 접히면 옆 패널이 그 아래에서 시작하도록 높이를 알려 준다
 new ResizeObserver(([e]) => document.documentElement.style.setProperty("--hh", Math.round(e.target.getBoundingClientRect().height) + "px"))

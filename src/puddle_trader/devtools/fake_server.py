@@ -59,6 +59,9 @@ class FakeTossServer:
         self.no_trade_symbols: set[str] = set()      # 직전 1분에 체결이 없어 그 봉이 없는 종목
         self.prev_close: dict[str, float] = {}       # 전일 종가 (없으면 BASE_PRICE)
         self.daily_includes_today = True             # 일봉 응답에 오늘(진행 중) 봉이 들어가는지
+        self.holiday = False                         # True 면 장 운영 일정이 휴장일로 나온다
+        self.warnings: dict[str, list[dict]] = {}    # 종목코드 → 매수 유의사항 목록
+        self.fail_paths: set[str] = set()            # 이 경로들은 500 을 돌려준다 (장애 흉내)
         # 데모 시나리오용 훅: price_fn(symbol, now) → 현재가, signal_fn(symbol, now) → 신호 여부
         self.price_fn = None
         self.signal_fn = None
@@ -176,6 +179,9 @@ class FakeTossServer:
                  "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1"},
             )
         time.sleep(delay / 1000)
+        if url.path in self.fail_paths:
+            return self._send(h, 500, {"error": {"requestId": "fake", "code": "internal-error",
+                                                 "message": "x"}})
         if url.path == "/api/v1/prices":
             now = self.now_fn()
             result = [{"symbol": s, "timestamp": now.isoformat(), "currency": "KRW",
@@ -192,8 +198,12 @@ class FakeTossServer:
                       "bids": [{"price": str(last - 100 * k), "volume": "500"} for k in (1, 2, 3)]}
         elif url.path == "/api/v1/market-calendar/KR":
             day = self.now_fn().date().isoformat()
-            result = {"today": {"date": day, "integrated": {"regularMarket": {
-                "startTime": f"{day}T09:00:00+09:00", "endTime": f"{day}T15:30:00+09:00"}}}}
+            hours = {"regularMarket": {"startTime": f"{day}T09:00:00+09:00",
+                                       "endTime": f"{day}T15:30:00+09:00"}}
+            result = {"today": {"date": day, "integrated": None if self.holiday else hours}}
+        elif url.path.startswith("/api/v1/stocks/") and url.path.endswith("/warnings"):
+            # 매수 유의사항 (VI 발동, 투자경고 등). warnings[종목코드] 로 넣어 둔 것만 돌려준다.
+            result = self.warnings.get(url.path.split("/")[4], [])
         else:
             return self._send(h, 404, {"error": {"requestId": "fake", "code": "not-found",
                                                  "message": url.path}})

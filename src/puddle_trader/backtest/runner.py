@@ -51,11 +51,24 @@ def split_days(days: list[date], train_ratio: float) -> tuple[set[date], set[dat
     return set(days[:cut]), set(days[cut:])
 
 
-def build_market_filter(data: Data, proxy_id: str | None) -> engine.MarketFilter | None:
+def build_market_filter(data: Data, proxy_id: str | None, lookback_minutes: int = 5,
+                        min_return: float = -0.005) -> engine.MarketFilter | None:
     if not proxy_id or proxy_id not in data:
         return None
     closes = {b.ts: b.close for bars in data[proxy_id].values() for b in bars}
-    return engine.MarketFilter(closes=closes)
+    return engine.MarketFilter(closes=closes, lookback_minutes=lookback_minutes,
+                               min_return=min_return)
+
+
+def guard_filter(data: Data, strategy_cfg: dict[str, Any] | None) -> engine.MarketFilter | None:
+    """strategy.yaml 의 market_guard 로 만든 필터 (실시간 감시가 쓰는 것과 같은 값).
+
+    꺼져 있거나 지수 대용 종목의 1분봉이 없으면 None.
+    """
+    g = engine.MarketFilter.params_from_config(strategy_cfg)
+    if g is None:
+        return None
+    return build_market_filter(data, g["proxy"], g["lookback_minutes"], g["min_return"])
 
 
 def grid_combos(grid: dict[str, Any] | None, has_proxy: bool) -> list[dict[str, Any]]:
@@ -112,14 +125,17 @@ def base_combo(det: DetectorParams, ex: engine.ExitParams,
 def run_single(
     data: Data, costs: dict[str, CostModel], groups: dict[str, str],
     det: DetectorParams, ex: engine.ExitParams, session: engine.SessionParams,
-    limits: engine.LimitParams,
+    limits: engine.LimitParams, mfilter: engine.MarketFilter | None = None,
 ) -> dict[str, Any]:
-    """현재 설정 그대로 전체 기간을 돌린다. 종목군별 결과 반환."""
-    combo = base_combo(det, ex, session)
+    """현재 설정 그대로 전체 기간을 돌린다. 종목군별 결과 반환.
+
+    mfilter: 지수 급락 필터 (guard_filter). 실시간 감시가 켜고 도는 설정이면 여기서도 켠다.
+    """
+    combo = dict(base_combo(det, ex, session), market_filter=mfilter is not None)
     out: dict[str, Any] = {"mode": "single", "combo": combo, "groups": {}}
     for group in sorted(set(groups.values())):
         sub = {sid: v for sid, v in data.items() if groups[sid] == group}
-        trades = _run_combo(sub, costs, combo, det, ex, session, limits, None, None)
+        trades = _run_combo(sub, costs, combo, det, ex, session, limits, mfilter, None)
         out["groups"][group] = {"metrics": _summ(trades), "trades": trades,
                                 "symbols": sorted(sub), "days": len(all_days(sub))}
     return out
@@ -178,5 +194,13 @@ def params_snapshot(det: DetectorParams, ex: engine.ExitParams, session: engine.
     """재현용 파라미터 기록 (backtest_runs.params_json)."""
     ses = asdict(session)
     ses["open"], ses["close"] = session.open.isoformat(), session.close.isoformat()
+    det2 = replace(det, min_drop_rate=combo["min_drop_rate"], max_drop_rate=combo["max_drop_rate"])
+    ex2 = replace(ex, take_profit_rate=combo["take_profit_rate"],
+                  stop_loss_rate=combo["stop_loss_rate"])
+    ses2 = replace(session, skip_open_minutes=combo["skip_open_minutes"])
+    # 지문에는 이 조합이 실제로 쓴 값을 넣는다 (같은 값으로 한 연습 매매와 맞춰 볼 수 있게).
     return {"detector": asdict(det), "exit": asdict(ex), "session": ses,
-            "limits": asdict(limits), "costs": costs_cfg or {}, "combo": combo}
+            "limits": asdict(limits), "costs": costs_cfg or {}, "combo": combo,
+            "config_hash": engine.params_fingerprint(
+                det2, ex2, ses2, limits, costs_cfg,
+                {"market_filter": bool(combo["market_filter"])})}

@@ -68,6 +68,11 @@ tradebot watch --mode paper
 백테스트 판정 기준과 순서는 [docs/PROFIT_PLAN.md](docs/PROFIT_PLAN.md) 참고. 비용 가정
 (`config/strategy.yaml` 의 `costs`)은 추정치이므로 실제 수수료·세금으로 먼저 맞출 것.
 
+연습 매매에는 안전장치가 걸려 있다: 하루 손실 한도와 연속 손실에 닿으면 그날은 새로 사지 않고,
+프로그램을 껐다 켜도 그날의 한도가 이어지며, 매수 유의사항(VI 등)이 있는 종목·지수 급락 중·
+휴장일에는 사지 않는다. 한도를 넓히는 설정 변경은 다음 거래일부터 적용된다.
+자세한 내용은 [docs/SAFETY.md](docs/SAFETY.md).
+
 ## 구조
 
 ```

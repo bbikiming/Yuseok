@@ -18,7 +18,15 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .. import favorites, notify
-from ..config import AppConfig, save_credentials, save_env_values, save_local_overrides
+from ..config import (
+    AppConfig,
+    cancel_pending,
+    next_weekday,
+    save_credentials,
+    save_env_values,
+    save_local_overrides,
+    today_kst,
+)
 from . import qr, service
 from .access import (
     COOKIE,
@@ -90,7 +98,8 @@ def build_status(app: UiApp, remote: bool = False,
         day = now.date().isoformat()
         todays = [t for t in hist["trades"] if t["entry_time"][:10] == day]
         signals_today = len(todays)
-        closed_today = [t for t in todays if not t["open"]]
+        closed_today = [t for t in todays if "amounts" in t]
+        guard = service.guard_summary(cfg, app.guard_usage(conn, cfg))
     finally:
         conn.close()
     auth = state.get("auth") or {}
@@ -102,6 +111,7 @@ def build_status(app: UiApp, remote: bool = False,
         "remote": remote, "phone": None if remote else phone,
         "demo": app.demo, "mode": "paper", "now": now.isoformat(timespec="seconds"),
         "in_session": app.in_session(), "has_keys": has_keys(), "connected": bool(auth.get("ok")),
+        "holiday": app.holiday(), "guard": guard,
         "watch": watching,
         "counts": {"symbols": n_symbols, "signals_today": signals_today, "open": len(positions)},
         "positions": positions,
@@ -289,6 +299,7 @@ class Handler(BaseHTTPRequestHandler):
             alerts = service.notify_summary(notify.NotifyConfig.from_env(), app.notifier.last,
                                             self._remote())
             return self._json({"values": service.read_settings(cfg), "has_keys": has_keys(),
+                               "pending": service.pending_settings(),
                                "notify": alerts,
                                "auth": auth, "economics": service.economics(cfg),
                                "watching": app.watch_task.snapshot()["state"] == "running"})
@@ -299,7 +310,8 @@ class Handler(BaseHTTPRequestHandler):
                 live = app.live_positions()
                 for t in hist["trades"]:
                     # 프로그램이 중간에 꺼져 결과를 못 본 매매는 '확인 못 함'으로 표시한다
-                    t["stale"] = bool(t["open"]) and t["signal_id"] not in live
+                    t["stale"] = t["invalid"] or (bool(t["open"])
+                                                  and t["signal_id"] not in live)
                 return self._json(hist)
             if url.path == "/api/signal":
                 detail = service.signal_detail(conn, cfg, q.get("id", ""))
@@ -312,6 +324,8 @@ class Handler(BaseHTTPRequestHandler):
                     hold = timedelta(minutes=detail["max_hold_minutes"])
                     detail["deadline"] = (datetime.fromisoformat(trade["entry_time"])
                                           + hold).isoformat(timespec="seconds")
+                elif trade.get("invalid"):
+                    trade["stale"] = True
                 return self._json(detail)
             if url.path == "/api/backtest":
                 state = app.load_state()
@@ -383,11 +397,29 @@ class Handler(BaseHTTPRequestHandler):
             save_credentials(cid, secret)
             return self._json(app.check_connection())
         if url.path == "/api/settings":
-            patch = service.settings_patch(body, service.read_settings(AppConfig.load()))
-            if patch:
-                save_local_overrides(patch)
+            confirmed = body.pop("confirm", False) is True
+            plan = service.settings_plan(body, service.read_settings(AppConfig.load()),
+                                         service.read_settings(AppConfig.load(local=False)))
+            start = next_weekday(today_kst())
+            if plan["later"]:
+                # 한도를 넓히는 변경: 이 컴퓨터에서만, 들고 있는 것이 없을 때, 한 번 더 확인한 뒤,
+                # 다음 거래일부터 적용한다.
+                if self._remote():
+                    raise ApiError(403, "한도를 넓히는 변경은 컴퓨터에서만 할 수 있어요")
+                if app.live_positions():
+                    raise ApiError(409, "연습 매매를 들고 있는 동안에는 한도를 넓힐 수 없어요")
+                if not confirmed:
+                    labels = [service.SETTING_LABELS[n] for n in plan["later_fields"]]
+                    return self._json({"needs_confirm": True, "fields": labels,
+                                       "from": start.isoformat()})
+            if plan["now"] or plan["later"]:
+                save_local_overrides(plan["now"], plan["later"], start)
             return self._json({"values": service.read_settings(AppConfig.load()),
+                               "pending": service.pending_settings(),
                                "economics": service.economics(AppConfig.load())})
+        if url.path == "/api/settings/pending/cancel":
+            cancel_pending()
+            return self._json({"pending": service.pending_settings()})
         if url.path == "/api/favorites/add":
             added = favorites.add(str(body.get("market", "KR")), str(body.get("code", "")),
                                   str(body.get("name", "")))

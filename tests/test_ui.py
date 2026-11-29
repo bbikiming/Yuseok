@@ -18,6 +18,7 @@ from helpers import KST
 
 from puddle_trader import config as config_mod
 from puddle_trader import favorites, notify
+from puddle_trader.backtest import engine
 from puddle_trader.config import AppConfig, save_credentials, save_local_overrides
 from puddle_trader.db.database import connect
 from puddle_trader.ui import access, qr, service
@@ -297,16 +298,16 @@ def test_settings_api_updates_the_example_amounts(served):
     _app, api = served
     status, before = api.get("/api/settings")
     assert status == 200 and before["values"]["order_amount"] == 300_000
-    status, after = api.post("/api/settings", {"order_amount": 600_000})
-    assert status == 200 and after["values"]["order_amount"] == 600_000
+    status, after = api.post("/api/settings", {"order_amount": 200_000})    # 줄이는 변경은 바로
+    assert status == 200 and after["values"]["order_amount"] == 200_000
     win = lambda payload: payload["economics"]["kinds"]["STOCK"]["win"]  # noqa: E731
-    assert win(after) > win(before)
-    assert api.get("/api/status")[1]["economics"]["order_amount"] == 600_000
+    assert win(after) < win(before)
+    assert api.get("/api/status")[1]["economics"]["order_amount"] == 200_000
     # 화면은 모든 칸을 함께 보낸다. 손대지 않은 값은 저장하지 않고, 소수 오차도 남기지 않는다.
     form = dict(after["values"], take_profit_rate=1.2 / 100)
     assert api.post("/api/settings", form)[0] == 200
     saved = yaml.safe_load((Path("config") / "local.yaml").read_text(encoding="utf-8"))
-    assert saved == {"risk": {"capital": {"max_order_amount_krw": 600_000}},
+    assert saved == {"risk": {"capital": {"max_order_amount_krw": 200_000}},
                      "strategy": {"exit": {"take_profit_2_rate": 0.012}}}
 
 
@@ -938,7 +939,7 @@ def test_history_and_signal_detail(served):
     seed_trade(app)
     status, hist = api.get("/api/history")
     assert status == 200 and hist["summary"] == {
-        "closed": 1, "wins": 0, "losses": 1, "timeouts": 0, "net_total": -2481}
+        "invalid": 0, "closed": 1, "wins": 0, "losses": 1, "timeouts": 0, "net_total": -2481}
     trade = hist["trades"][0]
     assert trade["name"] == "삼성전자" and trade["qty"] == 3 and trade["stale"] is False
     assert trade["result_text"] == "손절로 팔았어요"
@@ -1086,3 +1087,147 @@ def test_demo_buys_in_practice_without_keys(workdir):
         app.stop_watch()
         wait_for(lambda: app.watch_task.snapshot()["state"] != "running", timeout=10)
     assert not Path("data/tradebot.sqlite").exists() or app.db_path.endswith("demo.sqlite")
+
+
+# ---- 설정 보호: 넓히는 변경은 다음 거래일부터 ---------------------------------------
+def test_loosening_changes_wait_for_the_next_trading_day(served):
+    _app, api = served
+    start = config_mod.next_weekday(config_mod.today_kst())
+    # 금액을 늘리는 요청: 한 번 더 확인을 요구하고, 그 전에는 아무것도 저장하지 않는다
+    status, body = api.post("/api/settings", {"order_amount": 600_000, "max_hold_minutes": 20})
+    assert status == 200 and body == {"needs_confirm": True, "fields": ["한 번에 살 금액"],
+                                      "from": start.isoformat()}
+    assert not (Path("config") / "local.yaml").exists()
+    status, body = api.post("/api/settings", {"order_amount": 600_000, "max_hold_minutes": 20,
+                                              "confirm": True})
+    assert status == 200 and body["values"]["order_amount"] == 300_000     # 아직 그대로
+    assert body["values"]["max_hold_minutes"] == 20                         # 다른 값은 바로
+    assert body["pending"] == [{"name": "order_amount", "label": "한 번에 살 금액",
+                                "value": 600_000, "from": start.isoformat()}]
+    assert api.get("/api/settings")[1]["pending"] == body["pending"]
+    assert AppConfig.load().risk["capital"]["max_order_amount_krw"] == 300_000
+    later = AppConfig.load(today=start)
+    assert later.risk["capital"]["max_order_amount_krw"] == 600_000        # 그날부터 적용된다
+    # 손절을 넓히는 것, 하루 횟수를 늘리는 것도 기다린다. 좁히고 줄이는 것은 바로 적용된다.
+    current = service.read_settings(AppConfig.load())
+    plan = service.settings_plan({"stop_loss_rate": -0.01, "max_daily_entries": 8,
+                                  "take_profit_rate": 0.02}, current)
+    assert sorted(plan["later_fields"]) == ["max_daily_entries", "stop_loss_rate"]
+    assert plan["now"] == {"strategy": {"exit": {"take_profit_2_rate": 0.02}}}
+    plan = service.settings_plan({"stop_loss_rate": -0.003, "max_daily_entries": 2}, current)
+    assert plan["later"] == {} and plan["later_fields"] == []
+    # 같은 항목을 줄이면 기다리던 변경은 사라진다
+    status, body = api.post("/api/settings", {"order_amount": 100_000})
+    assert body["values"]["order_amount"] == 100_000 and body["pending"] == []
+    assert AppConfig.load(today=start).risk["capital"]["max_order_amount_krw"] == 100_000
+    # 취소
+    api.post("/api/settings", {"max_daily_entries": 9, "confirm": True})
+    assert len(api.get("/api/settings")[1]["pending"]) == 1
+    assert api.post("/api/settings/pending/cancel")[1] == {"pending": []}
+    assert AppConfig.load(today=start).risk["capital"]["max_daily_entries"] == 5
+
+
+def test_costs_cannot_be_lowered_below_the_shipped_assumptions(served):
+    _app, api = served
+    status, body = api.post("/api/settings", {"sell_tax_rate_stock": 0.0015})
+    assert status == 400 and "sell_tax_rate_stock" in body["error"]
+    status, body = api.post("/api/settings", {"commission_rate": 0.0})
+    assert status == 400 and "commission_rate" in body["error"]
+    assert not (Path("config") / "local.yaml").exists()
+    status, body = api.post("/api/settings", {"sell_tax_rate_stock": 0.0025})    # 올리는 건 된다
+    assert status == 200 and body["values"]["sell_tax_rate_stock"] == 0.0025
+    # 화면에서 올린 뒤에는 기본 설정 파일의 값까지만 다시 내릴 수 있다
+    assert api.post("/api/settings", {"sell_tax_rate_stock": 0.0020})[0] == 200
+    assert api.post("/api/settings", {"sell_tax_rate_stock": 0.0019})[0] == 400
+
+
+def test_limits_cannot_be_loosened_from_a_phone_or_while_holding(served_phone, served):
+    _papp, papi, handler = served_phone
+    papi.post("/api/login", {"code": handler.access.code})
+    cookie = {"Cookie": papi.headers["Set-Cookie"].split(";")[0]}
+    status, body = papi.post("/api/settings", {"order_amount": 600_000, "confirm": True},
+                             headers=cookie)
+    assert status == 403 and "컴퓨터" in body["error"]
+    assert papi.post("/api/settings", {"order_amount": 200_000}, headers=cookie)[0] == 200
+
+    app, api = served
+    app.live_positions = lambda: {"sig1": 99_500.0}       # 연습 매매를 들고 있는 중
+    status, body = api.post("/api/settings", {"stop_loss_rate": -0.01, "confirm": True})
+    assert status == 409 and "들고 있는" in body["error"]
+    assert api.post("/api/settings", {"stop_loss_rate": -0.004})[0] == 200   # 좁히는 건 된다
+
+
+def test_pending_changes_are_kept_apart_in_the_overrides_file(workdir):
+    today = datetime(2026, 11, 13).date()                  # 금요일
+    assert config_mod.next_weekday(today) == datetime(2026, 11, 16).date()
+    config_mod.save_local_overrides({"risk": {"capital": {"max_daily_entries": 3}}},
+                                    {"risk": {"capital": {"max_order_amount_krw": 500_000}}},
+                                    today=today)
+    saved = yaml.safe_load((workdir / "config" / "local.yaml").read_text(encoding="utf-8"))
+    later = {"risk": {"capital": {"max_order_amount_krw": 500_000}}}
+    assert saved == {"risk": {"capital": {"max_daily_entries": 3}},
+                     "pending": [{"from": "2026-11-16", "patch": later}]}
+    assert AppConfig.load(today=today).risk["capital"]["max_order_amount_krw"] == 300_000
+    monday = datetime(2026, 11, 16).date()
+    assert AppConfig.load(today=monday).risk["capital"]["max_order_amount_krw"] == 500_000
+    assert config_mod.pending_overrides(today)[0]["from"] == "2026-11-16"
+    assert config_mod.pending_overrides(monday) == []
+    # 날짜가 지난 뒤 다른 값을 저장하면, 적용된 변경은 일반 값으로 합쳐진다
+    config_mod.save_local_overrides({"risk": {"capital": {"max_daily_entries": 2}}}, today=monday)
+    saved = yaml.safe_load((workdir / "config" / "local.yaml").read_text(encoding="utf-8"))
+    assert saved == {"risk": {"capital": {"max_daily_entries": 2,
+                                          "max_order_amount_krw": 500_000}}}
+    assert AppConfig.load(local=False).risk["capital"]["max_daily_entries"] == 5
+
+
+# ---- 안전 한도가 화면에 보인다 -----------------------------------------------------
+def test_status_shows_how_much_of_todays_limits_is_used(served):
+    app, api = served
+    day = datetime(2026, 11, 13, 10, 21, tzinfo=KST)
+    app.now_fn = lambda: day + timedelta(hours=2)
+    guard = api.get("/api/status")[1]["guard"]
+    assert guard["halted"] is None and guard["loss_used"] == 0 and guard["streak"] == 0
+    assert guard["streak_limit"] == 3 and guard["loss_limit_krw"] == 6570   # 30만원 × 2.19%
+    seed_trade(app, signal_id="a", entry_at=day)                     # 손절 1건 (-0.83%)
+    guard = api.get("/api/status")[1]["guard"]
+    assert guard["streak"] == 1 and guard["loss_used"] == pytest.approx(0.0083 / 0.0219)
+    seed_trade(app, signal_id="b", entry_at=day + timedelta(minutes=20))
+    seed_trade(app, signal_id="c", entry_at=day + timedelta(minutes=40))
+    status = api.get("/api/status")[1]
+    assert status["guard"]["halted"] == "daily_loss" and status["guard"]["loss_used"] == 1.0
+    assert "손실 한도" in status["guard"]["text"] and status["holiday"] is False
+    # 다음 날에는 다시 0 에서 시작한다
+    app.now_fn = lambda: day + timedelta(days=3)
+    assert api.get("/api/status")[1]["guard"]["halted"] is None
+
+
+def test_practice_count_only_includes_trades_made_with_the_current_rules(served):
+    app, _api = served
+    seed_trade(app, signal_id="old")                     # 지문이 없는 옛 기록
+    cfg = AppConfig.load()
+    conn = app.db()
+    stats = service.paper_stats(conn, cfg)
+    assert (stats["n"], stats["other"], stats["invalid"]) == (0, 1, 0)
+    current = engine.config_fingerprint(cfg.strategy, cfg.risk)
+    conn.execute("update paper_trades set config_hash = ?", (current,))
+    conn.commit()
+    assert service.paper_stats(conn, cfg)["n"] == 1
+    # 규칙(손절폭)을 바꾸면 그 전 기록은 따로 센다
+    save_local_overrides({"strategy": {"exit": {"stop_loss_rate": -0.004}}})
+    changed = AppConfig.load()
+    stats = service.paper_stats(conn, changed)
+    assert (stats["n"], stats["other"]) == (0, 1)
+    steps = service.journey(connected=True, has_keys=True, cover_days=30, verdict="pass",
+                            paper=stats)
+    assert "설정을 바꾸기 전 1번은 따로 세요" in steps[3]["detail"]
+    conn.close()
+
+
+def test_halt_notice_and_recovery_summary_are_plain_sentences():
+    title, body = service.halt_notice("daily_loss")
+    assert title.startswith("[조치 불필요]") and "손실 한도" in body and "규칙대로" in body
+    title, body = service.halt_notice("api_errors")
+    assert title.startswith("[확인 필요]") and "인터넷" in body
+    text = service.recovered_text({"closed": 2, "resumed": 1, "invalid": 1, "pending": 0})
+    assert text == ("2건은 지난 가격 기록으로 결과를 확정했어요, 1건은 이어서 지켜봐요, "
+                    "1건은 결과를 확인하지 못했어요")

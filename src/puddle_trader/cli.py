@@ -104,7 +104,7 @@ def watch(
     from datetime import datetime
 
     from .api import TossApiError, TossClient
-    from .api.endpoints import MarketData, MarketInfo
+    from .api.endpoints import MarketData, MarketInfo, StockInfo
     from .backtest import engine
     from .db import repository as repo
     from .realtime.scanner import Scanner, SymbolSpec
@@ -143,6 +143,13 @@ def watch(
             typer.echo(f"[{ts}] PAPER BUY {obj.spec.id} {obj.entry_price:,.0f} "
                        f"TP {obj.tp:,.0f} SL {obj.sl:,.0f}")
             notifier.submit("entry", *ui_service.entry_notice(cfg, obj))
+        elif kind == "halt":
+            typer.echo(f"[{ts}] 새 진입 중단: {ui_service.HALT_TEXT.get(obj, obj)}")
+            notifier.submit("alert", *ui_service.halt_notice(obj))
+        elif kind == "resume":
+            typer.echo(f"[{ts}] 새 진입 재개")
+        elif kind == "recovered":
+            typer.echo(f"[{ts}] 꺼져 있던 사이의 연습 매매 정리: {ui_service.recovered_text(obj)}")
         elif kind == "exit":
             typer.echo(f"[{ts}] PAPER SELL {obj.symbol_id} {obj.exit_price:,.0f} "
                        f"{obj.result} 순수익 {obj.net_rate:+.3%}")
@@ -156,8 +163,6 @@ def watch(
         with TossClient(Credentials.from_env()) as client:
             if unknown:
                 # 종목 유형을 모르면 비용 모델(거래세·호가단위)이 틀린다. 한 번 조회해 저장한다.
-                from .api.endpoints import StockInfo
-
                 try:
                     for info in StockInfo(client).stocks(unknown):
                         repo.ensure_symbol(conn, "KR", info["symbol"], info.get("name"),
@@ -181,8 +186,13 @@ def watch(
                 DetectorParams.from_config(cfg.strategy),
                 engine.ExitParams.from_config(cfg.strategy),
                 engine.SessionParams.from_config(cfg.strategy),
-                engine.LimitParams.from_config(cfg.risk),
+                engine.LimitParams.from_config(cfg.risk, cfg.strategy),
                 cfg.strategy.get("costs"), conn=conn,
+                warnings_fn=StockInfo(client).warnings,
+                calendar_fn=MarketInfo(client).calendar_kr,
+                market_guard=engine.MarketFilter.params_from_config(cfg.strategy),
+                order_amount=ui_service.order_amount(cfg),
+                config_hash=engine.config_fingerprint(cfg.strategy, cfg.risk),
                 workers=int(rt.get("workers", 8)), prefilter=bool(rt.get("prefilter", True)),
                 prefilter_ratio=float(rt.get("prefilter_ratio", 0.7)),
                 max_spread_rate=float(rt.get("max_spread_rate", 0.004)),
@@ -527,7 +537,7 @@ def backtest(
 
     ex = _replace(engine.ExitParams.from_config(cfg.strategy), entry_model=entry_model)
     session = engine.SessionParams.from_config(cfg.strategy)
-    limits = engine.LimitParams.from_config(cfg.risk)
+    limits = engine.LimitParams.from_config(cfg.risk, cfg.strategy)
 
     conn = _open_db()
     data, costs, groups = runner.load_data(conn, costs_cfg)
@@ -559,14 +569,16 @@ def backtest(
                    "지연은 문제가 아니다.")
         for model, label in labels.items():
             res = runner.run_single(data, costs, groups, det,
-                                    _replace(ex, entry_model=model), session, limits)
+                                    _replace(ex, entry_model=model), session, limits,
+                                    runner.guard_filter(data, cfg.strategy))
             typer.echo(f"\n진입 가정: {label}")
             for group, g in res["groups"].items():
                 typer.echo(f"  [{group}] {_fmt_metrics(g['metrics'])}")
         conn.close()
         return
     if not grid:
-        res = runner.run_single(data, costs, groups, det, ex, session, limits)
+        res = runner.run_single(data, costs, groups, det, ex, session, limits,
+                                runner.guard_filter(data, cfg.strategy))
         typer.echo(f"설정: {_fmt_combo(res['combo'])}")
         for group, g in res["groups"].items():
             typer.echo(f"\n[{group}] 종목 {len(g['symbols'])}개 / {g['days']}거래일")
