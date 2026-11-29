@@ -312,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
                     # 프로그램이 중간에 꺼져 결과를 못 본 매매는 '확인 못 함'으로 표시한다
                     t["stale"] = t["invalid"] or (bool(t["open"])
                                                   and t["signal_id"] not in live)
+                hist["paper"] = service.paper_stats(conn, cfg)   # 지금 규칙으로 한 거래 수
                 return self._json(hist)
             if url.path == "/api/signal":
                 detail = service.signal_detail(conn, cfg, q.get("id", ""))

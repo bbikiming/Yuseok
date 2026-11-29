@@ -543,8 +543,16 @@ def test_warm_only_when_candidates_are_expected(env):
     _seed_tape(flat, signal="none")
     assert flat.expected_candidates(BOUNDARY) == 0
     assert flat.warm(2 * flat.expected_candidates(BOUNDARY)) == []        # 후보 없으면 안 연다
+    assert sc.connections_needed(BOUNDARY) == 2                           # 분봉 + 호가
+    assert flat.connections_needed(BOUNDARY) == 0
     sc.close()
     flat.close()
+    # 매수 유의사항을 확인할 때는 그 조회용 연결까지 미리 연다. 빠뜨리면 진입 결정이
+    # 연결 수립 시간만큼 늦어진다.
+    safe = _scanner(client, conn, clock, warnings_fn=lambda code: [])
+    _seed_tape(safe)
+    assert safe.connections_needed(BOUNDARY) == 3
+    safe.close()
 
 
 def test_timeout_is_not_retried(env):

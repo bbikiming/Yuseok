@@ -1208,6 +1208,8 @@ def test_practice_count_only_includes_trades_made_with_the_current_rules(served)
     conn = app.db()
     stats = service.paper_stats(conn, cfg)
     assert (stats["n"], stats["other"], stats["invalid"]) == (0, 1, 0)
+    paper = _api.get("/api/history")[1]["paper"]          # 연습 기록 화면도 같은 수를 보여 준다
+    assert (paper["n"], paper["other"], paper["need"]) == (0, 1, 50)
     current = engine.config_fingerprint(cfg.strategy, cfg.risk)
     conn.execute("update paper_trades set config_hash = ?", (current,))
     conn.commit()

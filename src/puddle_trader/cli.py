@@ -299,9 +299,11 @@ def bench(
     if connect_ms:
         cases.append(b.BenchCase("병렬 8 + 후보 압축 + 사전 연결", workers=8, prefilter=True,
                                  warm=True))
+        cases.append(b.BenchCase("위 + 안전 확인", workers=8, prefilter=True, warm=True,
+                                 safety=True))
     if server_limit:
         cases = [b.BenchCase(c.label + ", 제한기", c.workers, c.prefilter,
-                             max(1.0, server_limit * 0.8), c.warm) for c in cases]
+                             max(1.0, server_limit * 0.8), c.warm, c.safety) for c in cases]
     typer.echo(f"종목 {symbols}, 신호 {signals}, 응답 지연 {latency_ms:.0f}ms"
                f"(+0~{jitter_ms:.0f}), 연결 수립 {connect_ms:.0f}ms, "
                f"서버 한도 {server_limit or '없음'}, {cycles}사이클")

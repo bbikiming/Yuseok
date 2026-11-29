@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from ..api.client import TossClient
-from ..api.endpoints import MarketData
+from ..api.endpoints import MarketData, StockInfo
 from ..backtest.engine import ExitParams, LimitParams, SessionParams
 from ..config import AppConfig, Credentials
 from ..db import repository as repo
@@ -42,6 +42,9 @@ class BenchCase:
     prefilter: bool = False
     client_limit: float | None = None     # 클라이언트 측 초당 요청 제한 (그룹별)
     warm: bool = False                    # 분 마감 직전 사전 연결
+    # 안전 확인을 켠다: 진입 전 매수 유의사항 조회, 지수 대용 종목 가격 조회, 1회 금액 확인.
+    # 실제 감시(`tradebot watch`, 화면)는 항상 켜고 돈다.
+    safety: bool = False
 
 
 @dataclass
@@ -84,9 +87,11 @@ def run_case(
     det = DetectorParams()
     limits = LimitParams(max_daily_entries=max(5, n_signals))
     limit_cfg = (
-        {"MARKET_DATA": case.client_limit, "MARKET_DATA_CHART": case.client_limit}
+        {"MARKET_DATA": case.client_limit, "MARKET_DATA_CHART": case.client_limit,
+         "STOCK": case.client_limit}
         if case.client_limit else {}
     )
+    guard = {"proxy": "KR:069500", "lookback_minutes": 5, "min_return": -0.005}
     found = 0
     cycle_ms: list[float] = []
     with FakeTossServer(latency_ms, jitter_ms, server_limit, candle_lag_ms, signal_codes,
@@ -108,6 +113,9 @@ def run_case(
                                   # workers=1 은 '순차 조회' 기준선: 호가 선조회용 스레드도 끈다
                                   speculative_books=0 if case.workers == 1 else 5,
                                   settle_seconds=settle_seconds,
+                                  warnings_fn=StockInfo(client).warnings if case.safety else None,
+                                  market_guard=guard if case.safety else None,
+                                  order_amount=300_000 if case.safety else None,
                                   now_fn=clock.now, stats=stats)
                 window = scanner.tape.window
                 for spec in specs:                    # 테이프를 정상 운용 상태로 채운다
@@ -119,8 +127,8 @@ def run_case(
                         scanner.tape.add(spec.id, boundary - timedelta(seconds=2), BASE_PRICE)
                 if idle_seconds:
                     time.sleep(idle_seconds)          # 쉬는 동안 연결이 닫힌다
-                if case.warm:
-                    wait(scanner.warm())              # 실운용에서는 분 마감 2초 전에 실행
+                if case.warm:                         # 실운용에서는 분 마감 2초 전에 실행
+                    wait(scanner.warm(scanner.connections_needed(boundary)))
                 clock.set(boundary)                   # 분이 바뀐 순간부터 잰다
                 t0 = time.perf_counter()
                 found += len(scanner.on_minute_close(boundary))
@@ -147,6 +155,7 @@ DEFAULT_CASES = [
     BenchCase("순차 조회, 전 종목"),
     BenchCase("병렬 8, 전 종목", workers=8),
     BenchCase("병렬 8 + 후보 압축", workers=8, prefilter=True),
+    BenchCase("병렬 8 + 후보 압축 + 안전 확인", workers=8, prefilter=True, safety=True),
 ]
 
 

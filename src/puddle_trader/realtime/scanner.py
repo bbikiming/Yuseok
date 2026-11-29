@@ -219,8 +219,9 @@ class Scanner:
         # 스레드 수 = 분봉 병렬 조회(workers) + 호가 선조회(speculative_books).
         # 호가 선조회가 분봉 조회 뒤에 줄 서면 왕복이 한 번 더 든다.
         self._pool_size = max(1, workers) + max(0, speculative_books) * (2 if warnings_fn else 1)
-        # 사전 연결 수. 후보 1개가 연결 2개(분봉 + 호가)를 쓴다. 기본 6개면 동시 후보 3개까지
-        # 새 연결 없이 처리한다. 더 늘리면 사전 연결 요청 자체가 초당 한도를 넘길 수 있다.
+        # 사전 연결 수. 후보 1개가 연결 2~3개(분봉 + 호가 + 유의사항)를 쓴다. 기본 6개면 동시
+        # 후보 2~3개까지 새 연결 없이 처리한다. 더 늘리면 사전 연결 요청 자체가 초당 한도를
+        # 넘길 수 있다.
         self.warm_connections = (min(self._pool_size, 6) if warm_connections is None
                                  else warm_connections)
         # 후보가 이 수 이하이면 분봉과 동시에 호가도 미리 조회한다 (왕복 1회 절약).
@@ -559,6 +560,11 @@ class Scanner:
             return 0
         return sum(1 for s in self.symbols if self._eligible(s, boundary))
 
+    def connections_needed(self, boundary: datetime) -> int:
+        """boundary 의 분 마감에서 동시에 쓸 연결 수: 후보 1개가 분봉 + 호가 (+ 유의사항)."""
+        per_candidate = 3 if self.warnings_fn is not None else 2
+        return per_candidate * self.expected_candidates(boundary)
+
     def warm(self, n: int | None = None) -> list[Future]:
         """분 마감 직전에 연결을 미리 맺어 둔다. 기다리지 않고 바로 돌아온다.
 
@@ -835,9 +841,8 @@ class Scanner:
                     if (warm_lead_seconds > 0 and warmed_for != next_boundary
                             and 60.0 - since <= warm_lead_seconds):
                         warmed_for = next_boundary
-                        # 다음 분 마감에 조회할 종목이 있을 때만, 필요한 만큼만 연다
-                        # (후보 1개 = 분봉 + 호가 = 연결 2개).
-                        self.warm(2 * self.expected_candidates(next_boundary))
+                        # 다음 분 마감에 조회할 종목이 있을 때만, 필요한 만큼만 연다.
+                        self.warm(self.connections_needed(next_boundary))
                 except TossApiError as exc:
                     self.stats.count("loop_errors")
                     self._note_api(False, now)

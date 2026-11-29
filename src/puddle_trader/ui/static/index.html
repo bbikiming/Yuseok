@@ -260,7 +260,25 @@ const hm = (iso) => (iso || "").slice(11, 16);
 const pct = (r) => (Math.abs(r) * 100).toFixed(1).replace(/\.0$/, "") + "%";
 let status = null, timer = null;
 
-async function api(path, body) {
+// 화면마다 필요한 데이터. 상태 조회와 동시에 미리 보내 두면 화면 전환이 조회 한 번 시간에 끝난다.
+const PAGE_DATA = {
+  signals: () => "/api/history", history: () => "/api/history", favorites: () => "/api/favorites",
+  backtest: () => "/api/backtest", settings: () => "/api/settings",
+  signal: (arg) => "/api/signal?id=" + encodeURIComponent(decodeURIComponent(arg || "")),
+};
+const early = {};   // 미리 보낸 조회 (주소 → 응답). 화면이 같은 주소를 조회하면 이것을 받는다
+function prefetch(page, arg) {
+  for (const k of Object.keys(early)) delete early[k];
+  if (!PAGE_DATA[page]) return;
+  const path = PAGE_DATA[page](arg);
+  early[path] = request(path);
+  early[path].catch(() => {});      // 실패는 화면이 이 조회를 기다릴 때 알린다
+}
+function api(path, body) {
+  if (body === undefined && early[path]) { const sent = early[path]; delete early[path]; return sent; }
+  return request(path, body);
+}
+async function request(path, body) {
   const opt = body === undefined ? {} : {method: "POST", body: JSON.stringify(body),
     headers: {"Content-Type": "application/json", "X-Tradebot": "1"}};
   const res = await fetch(path, opt);
@@ -482,7 +500,8 @@ function dots(n) {
     Array.from({length: 10}, (_, i) => `<span class="${i < n ? "on" : ""}"></span>`).join("") + "</div>";
 }
 function resultChip(t) {
-  if (t.stale) return `<span class="chip">결과 확인 못 함</span>`;
+  if (t.invalid) return `<span class="chip">결과 확인 못 함</span>`;
+  if (t.stale) return `<span class="chip">결과 확인 전</span>`;
   if (t.open) return `<span class="chip fail">지켜보는 중</span>`;
   if (t.result === "WIN") return `<span class="chip win">▲ 목표가에 팔림</span>`;
   if (t.result === "LOSS") return `<span class="chip loss">▼ 손절</span>`;
@@ -606,9 +625,12 @@ async function viewSignal(id) {
   let head, result = "";
   if (t.open && !t.stale) {
     head = `<span class="chip fail">지켜보는 중 · ${hm(d.deadline)}까지</span>`;
-  } else if (t.stale) {
+  } else if (t.invalid) {
     head = `<span class="chip">결과 확인 못 함</span>`;
-    result = `<p class="note">프로그램이 중간에 꺼져서 이 매매가 어떻게 끝났는지 기록하지 못했어요.</p>`;
+    result = `<p class="note">프로그램이 꺼져 있었고 그때의 가격 기록도 구하지 못해서, 이 매매가 어떻게 끝났는지 알 수 없어요. 합계와 판정에는 넣지 않습니다.</p>`;
+  } else if (t.stale) {
+    head = `<span class="chip">결과 확인 전</span>`;
+    result = `<p class="note">프로그램이 중간에 꺼져서 아직 결과를 기록하지 못했어요. 연습을 다시 시작하면 지난 가격 기록으로 결과를 확인합니다.</p>`;
   } else {
     const a = t.amounts, cls = a.net >= 0 ? "up" : "down";
     head = resultChip(t);
@@ -713,16 +735,17 @@ ${kind("STOCK", "일반 주식", "")}${kind("ETF", "ETF", ` <span class="sub" st
 
 /* ---------- 연습 기록 ---------- */
 async function viewHistory() {
-  const h = await api("/api/history"), s = h.summary, NEED = 50, k = status.economics.kinds.STOCK;
-  const cls = s.net_total >= 0 ? "up" : "down";
+  const h = await api("/api/history"), s = h.summary, NEED = h.paper.need, k = status.economics.kinds.STOCK;
+  const cls = s.net_total >= 0 ? "up" : "down", n = Math.min(h.paper.n, NEED);   // 지금 규칙으로 한 거래만 센다
   return `<div><h1>연습 기록</h1><p class="sub">지금까지 연습으로 사고판 결과예요. 실제 돈은 오가지 않았습니다.</p></div>
 <section class="card"><div class="stats num"><div class="stat"><div>끝난 연습 매매</div><div>${s.closed}번</div></div>
 <div class="stat"><div>목표가에 팔림</div><div>${s.wins}번</div></div><div class="stat"><div>손절</div><div>${s.losses}번</div></div>
 <div class="stat"><div>시간 종료</div><div>${s.timeouts}번</div></div>
 <div class="stat"><div>합계 (수수료·세금 뺀 뒤)</div><div class="${s.closed ? cls : ""}">${s.closed ? signed(s.net_total) : "—"}</div></div></div>
-<div class="between" style="font-size:15px"><span class="num"><b>${NEED}번 중 ${Math.min(s.closed, NEED)}번</b> 쌓였어요</span>
-<span class="sub">${s.closed < NEED ? `${NEED}번이 쌓여야 운과 실력을 구분할 수 있어요` : "판단할 만큼 쌓였어요"}</span></div>
-<div class="meter" role="img" aria-label="필요한 ${NEED}번 중 ${Math.min(s.closed, NEED)}번의 연습 매매가 끝났습니다"><div style="width:${Math.min(100, s.closed / NEED * 100)}%"></div></div>
+<div class="between" style="font-size:15px"><span class="num">지금 규칙으로 <b>${NEED}번 중 ${n}번</b> 쌓였어요</span>
+<span class="sub">${n < NEED ? `${NEED}번이 쌓여야 운과 실력을 구분할 수 있어요` : "판단할 만큼 쌓였어요"}</span></div>
+<div class="meter" role="img" aria-label="필요한 ${NEED}번 중 ${n}번의 연습 매매가 끝났습니다"><div style="width:${n / NEED * 100}%"></div></div>
+${h.paper.other ? `<p class="small sub num">거래 규칙을 바꾸기 전에 한 ${h.paper.other}번은 위 횟수에 넣지 않아요. 서로 다른 규칙의 결과를 섞으면 판단할 수 없기 때문이에요.</p>` : ""}
 <p class="note num">한 번 목표가에 팔리면 약 ${signed(k.win)}, 한 번 손절하면 약 ${signed(k.loss)}이에요. 그래서 <b>10번 중 ${k.need_of_10}번은 목표가에 팔려야 본전</b>입니다.</p></section>
 ${s.invalid ? `<p class="note">프로그램이 꺼져 있어서 결과를 확인하지 못한 매매가 <b class="num">${s.invalid}건</b> 있어요. 합계와 판정에는 넣지 않고, 건수로만 남겨 둡니다.</p>` : ""}
 <section class="card"><h2>전체 기록</h2>${tradeList(h.trades, "아직 기록이 없어요. 연습을 시작하면 여기에 쌓입니다.")}
@@ -861,6 +884,7 @@ ${notifyCard}${phoneCard}${installCard}
 /* ---------- 그리기 ---------- */
 async function render() {
   clearTimeout(timer);
+  prefetch(...route());
   try { status = await api("/api/status"); } catch (e) { $("#view").innerHTML = `<p class="note warn">${esc(e.message)}</p>`; return; }
   drawNav(); drawTop(); drawSide();
   const [page, arg] = route();
