@@ -597,3 +597,29 @@ def test_prices_are_checked_more_often_near_the_exit_prices(env):
     assert off.watch_interval(0.5) == 0.5                 # 끄면 항상 보유 중 간격
     assert off.warm_connections == 9                      # 후보 3개 × (분봉 + 호가 + 유의사항)
     off.close()
+
+
+def test_rate_limiter_slows_itself_after_a_429_and_recovers_slowly(monkeypatch):
+    clock = FakeTime()
+    monkeypatch.setattr(ratelimit, "time", clock)
+    lim = ratelimit.RateLimiter(8)
+    lim.penalize(1.0)
+    lim.penalize(1.0)                       # 같은 순간의 429 여러 개는 한 번으로 친다
+    assert lim.state() == {"rate": 5, "configured": 8, "throttled": 1}
+    clock.t += 2
+    lim.penalize(1.0)
+    assert lim.state()["rate"] == 3
+    for _ in range(10):                     # 계속 걸려도 1 아래로는 내려가지 않는다
+        clock.t += 2
+        lim.penalize(0.1)
+    assert lim.state()["rate"] == 1
+    clock.t += lim.RECOVER_SECONDS - 1
+    lim.acquire()
+    assert lim.state()["rate"] == 1         # 아직 조용했던 시간이 모자라다
+    clock.t += 2
+    lim.acquire()
+    assert lim.state()["rate"] == 2         # 한 단계만 되돌린다
+    for _ in range(20):
+        clock.t += lim.RECOVER_SECONDS + 1
+        lim.acquire()
+    assert lim.state()["rate"] == 8         # 설정값보다 올라가지는 않는다

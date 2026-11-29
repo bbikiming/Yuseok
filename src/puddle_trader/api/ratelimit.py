@@ -37,6 +37,10 @@ class RateLimiter:
     # 보낸 시각과 서버 도착 시각의 차이가 요청마다 달라서, 창을 정확히 1초로 잡으면
     # 연속한 두 묶음이 서버 쪽에서는 1초 안에 겹쳐 보일 수 있다. 창을 10% 넓게 잡는다.
     MARGIN = 1.1
+    # 설정의 한도는 추정치다. 서버가 429 로 "너무 잦다"고 하면 스스로 한도를 낮추고
+    # (× SLOWDOWN), 이 시간 동안 429 가 없으면 한 단계씩 되돌린다.
+    SLOWDOWN = 0.7
+    RECOVER_SECONDS = 300.0
 
     def __init__(self, rate_per_sec: float):
         rate = float(rate_per_sec)
@@ -44,6 +48,9 @@ class RateLimiter:
             self.max_calls, self.window = int(rate), self.MARGIN
         else:
             self.max_calls, self.window = 1, self.MARGIN / rate
+        self.configured = self.max_calls     # 설정된 한도 (되돌릴 때의 상한)
+        self.throttled = 0                   # 429 로 한도를 낮춘 횟수
+        self._last_hit: float | None = None
         self._sent: deque[float] = deque()
         self._blocked_until = 0.0
         self._lock = threading.Lock()
@@ -54,6 +61,10 @@ class RateLimiter:
         while True:
             with self._lock:
                 now = time.monotonic()
+                if (self.max_calls < self.configured and self._last_hit is not None
+                        and now - self._last_hit >= self.RECOVER_SECONDS):
+                    self.max_calls += 1          # 조용했으면 한 단계 되돌린다
+                    self._last_hit = now
                 while self._sent and now - self._sent[0] >= self.window:
                     self._sent.popleft()
                 if now >= self._blocked_until and len(self._sent) < self.max_calls:
@@ -67,6 +78,17 @@ class RateLimiter:
             waited += wait
 
     def penalize(self, seconds: float) -> None:
-        """429 를 받았을 때: 지정 시간 동안 모든 스레드의 요청을 멈춘다."""
+        """429 를 받았을 때: 지정 시간 동안 모든 스레드의 요청을 멈추고, 한도를 낮춘다."""
         with self._lock:
-            self._blocked_until = max(self._blocked_until, time.monotonic() + seconds)
+            now = time.monotonic()
+            self._blocked_until = max(self._blocked_until, now + seconds)
+            # 같은 순간에 여러 요청이 함께 429 를 받아도 한 번만 낮춘다
+            if self._last_hit is None or now - self._last_hit >= 1.0:
+                self.max_calls = max(1, int(self.max_calls * self.SLOWDOWN))
+                self.throttled += 1
+            self._last_hit = now
+
+    def state(self) -> dict[str, int]:
+        with self._lock:
+            return {"rate": self.max_calls, "configured": self.configured,
+                    "throttled": self.throttled}

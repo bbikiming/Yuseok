@@ -126,3 +126,30 @@ def test_init_db_is_idempotent(tmp_path):
     cols = {r[1] for r in conn.execute("pragma table_info(symbols)")}
     assert "security_type" in cols
     assert conn.execute("select count(*) from schema_migrations").fetchone()[0] == 6
+
+
+def test_client_lowers_its_own_request_rate_after_a_429(tmp_path):
+    """설정의 요청 한도는 추정치다. 서버가 너무 잦다고 하면 스스로 낮추고 요청은 끝까지 해낸다."""
+    calls = {"n": 0}
+
+    def fake(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oauth2/token":
+            return httpx.Response(200, json={"access_token": "tok", "token_type": "Bearer",
+                                             "expires_in": 3600})
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"},
+                                  json={"error": {"requestId": "r", "code": "rate-limit",
+                                                  "message": "x"}})
+        return httpx.Response(200, json={"result": {"candles": [], "nextBefore": None}})
+
+    cfg = AppConfig(api={"base_url": "https://toss.test", "retry_backoff_seconds": 0,
+                         "token_cache_path": str(tmp_path / "token.json"),
+                         "rate_limits_per_second": {"MARKET_DATA_CHART": 8}})
+    client = TossClient(Credentials("cid", "secret", 1), cfg, transport=httpx.MockTransport(fake))
+    assert client.throttle_state() == {}
+    res = client.request("GET", "/api/v1/candles", params={"symbol": "005930"})
+    assert res["candles"] == [] and calls["n"] == 2                    # 다시 시도해서 받았다
+    assert client.throttle_state() == {"MARKET_DATA_CHART": {"rate": 5, "configured": 8,
+                                                             "throttled": 1}}
+    client.close()

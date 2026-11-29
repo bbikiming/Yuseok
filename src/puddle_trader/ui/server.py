@@ -112,7 +112,7 @@ def build_status(app: UiApp, remote: bool = False,
         "remote": remote, "phone": None if remote else phone,
         "demo": app.demo, "mode": "paper", "now": now.isoformat(timespec="seconds"),
         "in_session": app.in_session(), "has_keys": has_keys(), "connected": bool(auth.get("ok")),
-        "holiday": app.holiday(), "guard": guard,
+        "holiday": app.holiday(), "guard": guard, "throttled": app.throttled(),
         "watch": watching,
         "counts": {"symbols": n_symbols, "signals_today": signals_today, "open": len(positions)},
         "positions": positions,
@@ -294,7 +294,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(build_status(app, self._remote(), self._phone_info()))
         cfg = AppConfig.load()
         if url.path == "/api/favorites":
-            return self._json({"symbols": favorites.load()["symbols"], "demo": app.demo})
+            return self._json({"symbols": app.favorites_checked(cfg), "demo": app.demo})
         if url.path == "/api/settings":
             auth = app.load_state().get("auth") or {}
             alerts = service.notify_summary(notify.NotifyConfig.from_env(), app.notifier.last,

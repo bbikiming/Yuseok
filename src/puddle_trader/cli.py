@@ -76,9 +76,24 @@ def favorites_add(symbol: str, name: str = typer.Option("", "--name")) -> None:
 
 @favorites_app.command("list")
 def favorites_list() -> None:
-    for s in _load_favorites()["symbols"]:
+    """관심종목과, 각 종목이 이 규칙에 맞는지 점검한 결과 (받아 둔 분봉이 있을 때)."""
+    from . import selection
+
+    symbols = _load_favorites()["symbols"]
+    checks = [selection.check(market=str(s.get("market", "KR")), name=s.get("name"), price=None)
+              for s in symbols]                      # 받아 둔 기록이 없으면 이름만 본다
+    if Path(_db_path()).exists():
+        cfg = AppConfig.load()
+        amount = float(cfg.risk.get("capital", {}).get("max_order_amount_krw", 0) or 0)
+        conn = _open_db()
+        checks = selection.check_symbols(conn, symbols, amount)
+        conn.close()
+    for s, c in zip(symbols, checks, strict=True):
         flag = "on" if s.get("enabled", True) else "off"
-        typer.echo(f"[{flag}] {s['market']}:{s['code']} {s.get('name', '')}")
+        tick = f" · 한 칸 {c['tick_rate'] * 100:.2f}%" if c.get("tick_rate") else ""
+        typer.echo(f"[{flag}] {s['market']}:{s['code']} {s.get('name', '')}{tick}")
+        for note in c["notes"]:
+            typer.echo(f"      [확인] {note}")
 
 
 @favorites_app.command("remove")

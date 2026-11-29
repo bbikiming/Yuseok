@@ -291,7 +291,14 @@ def test_favorites_api(served):
     assert next(s for s in body["symbols"] if s["code"] == "069500")["enabled"] is False
     status, body = api.post("/api/favorites/remove", {"market": "KR", "code": "069500"})
     assert all(s["code"] != "069500" for s in body["symbols"])
-    assert api.get("/api/favorites")[1]["symbols"] == body["symbols"]
+    listed = api.get("/api/favorites")[1]["symbols"]
+    assert [{k: v for k, v in s.items() if k != "check"} for s in listed] == body["symbols"]
+    # 종목마다 점검 결과가 붙는다. 가격 기록이 없으면 '아직 점검하지 못함'이다
+    assert all(s["check"] == {"checked": False, "tick_rate": None, "notes": []} for s in listed)
+    api.post("/api/favorites/add", {"market": "KR", "code": "122630", "name": "KODEX 레버리지"})
+    lev = next(s for s in api.get("/api/favorites")[1]["symbols"] if s["code"] == "122630")
+    assert "레버리지" in lev["check"]["notes"][0]
+    assert api.get("/api/status")[1]["throttled"] is False
 
 
 def test_settings_api_updates_the_example_amounts(served):

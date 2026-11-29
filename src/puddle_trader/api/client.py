@@ -247,6 +247,11 @@ class TossClient:
                 raise _to_error(resp)
             return resp.json().get("result")
 
+    def throttle_state(self) -> dict[str, dict[str, int]]:
+        """429 를 받아 스스로 한도를 낮춘 그룹들 ({그룹: {rate, configured, throttled}})."""
+        return {group: state for group, lim in self._limiters.items()
+                if (state := lim.state())["throttled"]}
+
     def reset_connections(self) -> None:
         """열려 있는 연결을 모두 닫는다 (연결 수립 비용 측정용). 다음 요청부터 새로 맺는다."""
         self._http.close()

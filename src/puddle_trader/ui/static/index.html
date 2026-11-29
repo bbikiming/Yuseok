@@ -135,6 +135,7 @@ background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2);transition:left .15s}
 @media (prefers-reduced-motion:reduce){.switch i::after,.btn{transition:none}}
 ul.list a.item{flex:1 1 240px;min-width:0;color:var(--ink2);text-decoration:none;display:flex;
 flex-direction:column}
+ul.list span.item{flex:1 1 240px;min-width:0;display:flex;flex-direction:column;gap:3px}
 ul.tips{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:8px}
 ul.events{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px;font-size:15px}
 ul.events li{display:flex;gap:12px}ul.events time{flex:none;width:48px;color:var(--sub)}
@@ -544,6 +545,7 @@ function viewHome() {
     cta = `<button class="btn primary" data-act="watch-start">연습 시작</button>`;
   }
   if (s.watch.state === "error") sub = s.watch.message;
+  const slow = running && s.throttled ? `<p class="note">증권사가 요청이 너무 잦다고 알려 와서, 가격을 확인하는 속도를 스스로 낮췄어요. 한동안 괜찮으면 조금씩 되돌립니다. 따로 하실 일은 없어요.</p>` : "";
   const cur = s.journey.find((j) => j.status === "current");
   const steps = s.journey.map((j) => {
     const tag = j.status === "done" ? "완료" : j.status === "current" ? "지금 여기" : "잠김";
@@ -571,7 +573,7 @@ ${tracker(p)}
     `<li><time class="num">${esc(e.time)}</time><span>${esc(e.text)}</span></li>`).join("") + "</ul>"
     : `<p class="sub">아직 아무 일도 없었어요.</p>`;
   return `<section class="card" style="flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:24px">
-<div style="flex:1 1 360px;min-width:0;display:flex;flex-direction:column;gap:12px"><div><h1>${title}</h1><p class="sub">${esc(sub)}</p></div>${cta ? `<div class="btns">${cta}</div>` : ""}</div>
+<div style="flex:1 1 360px;min-width:0;display:flex;flex-direction:column;gap:12px"><div><h1>${title}</h1><p class="sub">${esc(sub)}</p></div>${slow}${cta ? `<div class="btns">${cta}</div>` : ""}</div>
 <div class="stats num"><div class="stat"><div>지켜보는 종목</div><div>${s.counts.symbols}개</div></div>
 <div class="stat"><div>오늘 온 신호</div><div>${s.counts.signals_today}번</div></div>
 <div class="stat"><div>진행 중인 매매</div><div>${s.counts.open}건</div></div></div></section>
@@ -667,7 +669,8 @@ async function viewFavorites() {
   const rows = f.symbols.length ? `<ul class="list">` + f.symbols.map((s) => {
     const on = s.enabled !== false, kr = s.market === "KR";
     return `<li><span class="item" style="flex:1 1 220px"><b>${esc(s.name || s.code)}</b>
-<span class="small sub num">${kr ? "국내" : "미국"} · ${esc(s.code)}${kr ? "" : " · 미국 종목은 아직 지켜보지 못해요"}</span></span>
+<span class="small sub num">${kr ? "국내" : "미국"} · ${esc(s.code)}${kr ? "" : " · 미국 종목은 아직 지켜보지 못해요"}${kr && s.check && !s.check.checked ? " · 가격 기록이 없어 아직 점검하지 못했어요" : ""}</span>
+${((s.check || {}).notes || []).map((t) => `<span class="small num"><span class="chip">확인</span> ${esc(t)}</span>`).join("")}</span>
 <span class="btns"><button class="switch" role="switch" aria-checked="${on}" aria-label="${esc(s.name || s.code)} 지켜보기" data-act="fav-toggle" data-m="${esc(s.market)}" data-c="${esc(s.code)}" data-on="${on ? "0" : "1"}"><i></i>${on ? "지켜보는 중" : "쉬는 중"}</button>
 <button class="btn small" data-act="fav-remove" data-m="${esc(s.market)}" data-c="${esc(s.code)}" aria-label="${esc(s.name || s.code)} 삭제">삭제</button></span></li>`;
   }).join("") + "</ul>" : `<p class="sub">아직 종목이 없어요. 아래에서 추가해 주세요.</p>`;
@@ -684,7 +687,9 @@ ${f.symbols.length ? `<span class="small sub">${f.symbols.length}개 중 ${nOn}�
 <section class="card w2"><h2>어떤 종목이 좋나요</h2>
 <ul class="tips"><li><b>거래가 많은 큰 종목부터.</b> <span class="sub">사고파는 사람이 많아야 원하는 가격에 가깝게 거래돼요.</span></li>
 <li><b>ETF는 팔 때 거래세가 없어요.</b> <span class="sub num">그래서 지금 설정으로는 10번 중 ${eco.ETF.need_of_10}번만 목표가에 팔려도 본전이에요. 주식은 ${eco.STOCK.need_of_10}번이 필요해요.</span></li>
-<li><b>처음에는 2~5개면 충분해요.</b> <span class="sub">많이 넣는다고 신호가 더 좋아지지는 않아요.</span></li></ul>
+<li><b>처음에는 2~5개면 충분해요.</b> <span class="sub">많이 넣는다고 신호가 더 좋아지지는 않아요.</span></li>
+<li><b>가격 한 칸이 작은 종목.</b> <span class="sub">가격이 움직이는 한 칸이 가격의 0.10%보다 크면, 사고팔 때마다 그만큼 불리해요. 과거 기록을 받으면 종목마다 점검해서 여기에 알려 드려요.</span></li>
+<li><b>레버리지·인버스 상품은 빼 주세요.</b> <span class="sub">하루 변동이 커서 이 규칙의 좁은 손절과 맞지 않아요.</span></li></ul>
 <p class="note">미국 종목은 아직 지켜보지 못해요. 지금은 국내 종목만 됩니다.</p></section></div>`;
 }
 

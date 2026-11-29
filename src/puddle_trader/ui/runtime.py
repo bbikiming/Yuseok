@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .. import favorites
+from .. import favorites, selection
 from .. import notify as notify_mod
 from ..api.client import TossApiError, TossClient
 from ..api.endpoints import Account, MarketData, MarketInfo, StockInfo
@@ -136,6 +136,7 @@ class UiApp:
         self._demo_server = None
         self._demo_clock = None
         self._md: MarketData | None = None
+        self._client: TossClient | None = None
         self._prev_close: dict[str, float] = {}     # 종목 id → 전일 종가
         self._prev_day: date | None = None          # 위 값을 구한 날짜
         self._prev_loading = False
@@ -258,6 +259,7 @@ class UiApp:
         conn = self.db()
         md = MarketData(client)
         self._md = md
+        self._client = client
         self._prev_day, self._prev_retry_at = None, 0.0   # 종목이 바뀌었을 수 있으니 다시 받는다
         scanner = Scanner(
             md, specs,
@@ -329,6 +331,7 @@ class UiApp:
             scanner.close()
             self._scanner = None
             self._md = None
+            self._client = None
             conn.close()
             client.close()
             if self._demo_server is not None:
@@ -432,6 +435,32 @@ class UiApp:
         open_ = datetime.combine(now.date(), ses.open, tzinfo=now.tzinfo)
         close = datetime.combine(now.date(), ses.close, tzinfo=now.tzinfo)
         return now.weekday() < 5 and open_ <= now < close and not self.holiday()
+
+    def favorites_checked(self, cfg: AppConfig) -> list[dict[str, Any]]:
+        """관심종목과, 각 종목이 이 규칙에 맞는지 점검한 결과 (selection.check)."""
+        symbols = [dict(s) for s in favorites.load()["symbols"]]
+        scanner = self._scanner
+        prices = {}
+        if scanner is not None:
+            for s in symbols:
+                sid = repo.symbol_id(str(s.get("market", "KR")), str(s["code"]))
+                if (last := scanner.tape.last(sid)) is not None:
+                    prices[sid] = last
+        conn = self.db()
+        try:
+            checks = selection.check_symbols(conn, symbols, service.order_amount(cfg), prices)
+        finally:
+            conn.close()
+        for s, c in zip(symbols, checks, strict=True):
+            s["check"] = c
+        return symbols
+
+    def throttled(self) -> bool:
+        """증권사가 요청이 너무 잦다고 해서(429) 지금 스스로 속도를 낮춘 상태인가."""
+        client = self._client
+        if client is None:
+            return False
+        return any(s["rate"] < s["configured"] for s in client.throttle_state().values())
 
     def holiday(self) -> bool:
         """오늘이 휴장일로 확인됐는가 (감시 중일 때만 안다)."""
