@@ -129,6 +129,7 @@ class UiApp:
         self.watch_task = Task()
         self.backfill_task = Task()
         self.backtest_task = Task()
+        self.slow_task = Task()
         self._stop = threading.Event()
         self._scanner: Scanner | None = None
         self._session_events: deque[dict[str, str]] = deque(maxlen=50)
@@ -542,6 +543,38 @@ class UiApp:
             task.set("done", "시험이 끝났어요")
 
         return self.backtest_task.start(work)
+
+    # ---- 하루 한 번 점검 ("천천히") ----------------------------------------------
+    def start_slow_check(self) -> bool:
+        """일별 가격을 받아 두 규칙을 점검하고, 할 일이 생기면 알린다. 주문은 넣지 않는다."""
+        from datetime import timezone
+
+        from ..config import today_kst
+        from ..slow import daily, ledger, prices, sizing
+        from ..slow.settings import SlowConfig
+
+        def work(task: Task) -> None:
+            cfg = SlowConfig.load()
+            task.set(message="일별 가격을 받는 중…")
+            conn = self.db()
+            try:
+                result = daily.check(conn, cfg, prices.default_source(cfg.source),
+                                     datetime.now(timezone.utc))
+                if not result.ok:
+                    task.set("error", daily.sentences(result, cfg)[0])
+                    return
+                commitment = sizing.current(conn, today_kst())
+                new = []
+                for r in result.pairs:
+                    new += ledger.plan(conn, cfg, r, commitment)
+            finally:
+                conn.close()
+            for t in new:
+                self.notifier.submit("alert", *ledger.notice(t))
+            task.set("done", f"점검했어요. 새로 생긴 할 일 {len(new)}개" if new
+                     else "점검했어요. 새로 생긴 할 일은 없어요")
+
+        return self.slow_task.start(work)
 
     def shutdown(self) -> None:
         self._stop.set()

@@ -27,6 +27,10 @@ from ..config import (
     save_local_overrides,
     today_kst,
 )
+from ..slow import ledger as slow_ledger
+from ..slow import sizing as slow_sizing
+from ..slow import view as slow_view
+from ..slow.settings import SlowConfig
 from . import qr, service
 from .access import (
     COOKIE,
@@ -44,6 +48,20 @@ from .access import (
     vpn_address,
 )
 from .runtime import UiApp, has_keys
+
+
+def _number(value: Any, label: str) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        raise ApiError(400, f"{label}: 숫자를 넣어 주세요") from None
+    if out != out or out in (float("inf"), float("-inf")):
+        raise ApiError(400, f"{label}: 숫자를 넣어 주세요")
+    return out
+
+
+def _optional(value: Any) -> float | None:
+    return None if value in (None, "", 0, "0") else _number(value, "값")
 
 STATIC = Path(__file__).with_name("static")
 MAX_BODY = 64 * 1024
@@ -308,6 +326,11 @@ class Handler(BaseHTTPRequestHandler):
                                "watching": app.watch_task.snapshot()["state"] == "running"})
         conn = app.db()
         try:
+            if url.path == "/api/slow":
+                out = slow_view.overview(conn, SlowConfig.load(), today_kst())
+                out.update(check=app.slow_task.snapshot(), remote=self._remote(),
+                           demo=app.demo)
+                return self._json(out)
             if url.path == "/api/history":
                 hist = service.history(conn, cfg)
                 live = app.live_positions()
@@ -476,7 +499,44 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"started": app.start_backfill()})
         if url.path == "/api/backtest/run":
             return self._json({"started": app.start_backtest()})
+        if url.path == "/api/slow/check":
+            return self._json({"started": app.start_slow_check()})
+        if url.path == "/api/slow/size":
+            # 크기와 약속은 컴퓨터에서만 바꾼다 (휴대폰에서는 보기와 "했어요"만).
+            if self._remote():
+                raise ApiError(403, "크기는 컴퓨터에서만 바꿀 수 있어요")
+            return self._json(self._slow_size(body))
+        if url.path == "/api/slow/task":
+            conn = app.db()
+            try:
+                task = slow_ledger.mark(
+                    conn, int(_number(body.get("id"), "id")), str(body.get("status", "")),
+                    today_kst(), _optional(body.get("price")), _optional(body.get("qty")))
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+            finally:
+                conn.close()
+            return self._json({"id": task.id, "status": task.status})
         raise ApiError(404, "없는 주소예요")
+
+    def _slow_size(self, body: dict[str, Any]) -> dict[str, Any]:
+        cfg = SlowConfig.load()
+        conn = self.app.db()
+        try:
+            worst = slow_sizing.worst_case(conn, cfg, cfg.pairs[0])
+            weight = body.get("trend_weight")
+            c = slow_sizing.commit(
+                conn, worst, today_kst(), total=_number(body.get("total"), "전체 금액"),
+                max_loss=_number(body.get("max_loss"), "견딜 손실"),
+                trend_weight=None if weight in (None, "") else _number(weight, "추세 비중"),
+                panic_weight=_number(body.get("panic_weight") or 0, "공포 주간 비중"),
+                pledge=str(body.get("pledge", "")))
+        except slow_sizing.SizingError as exc:
+            raise ApiError(400, str(exc)) from None
+        finally:
+            conn.close()
+        return {"from": c.effective_from.isoformat(), "applied": c.effective_from <= today_kst(),
+                "trend_weight": c.trend_weight}
 
 
 def make_server(app: UiApp, port: int = 8765, phone: bool = False) -> ThreadingHTTPServer:

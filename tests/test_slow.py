@@ -608,3 +608,104 @@ def test_size_and_task_commands(tmp_path, monkeypatch):
     out = runner.invoke(cli.app, ["slow", "check"])
     assert "[할 일 있음] QLD 를 모두 파세요" in out.output
     assert sent == ["[할 일 있음] QLD 를 모두 파세요"]
+
+
+# ---- 화면("천천히")의 서버 주소 ----------------------------------------------------
+@pytest.fixture
+def served_slow(tmp_path, monkeypatch):
+    """설정을 복사한 빈 폴더에서 화면 서버를 띄운다. 가격은 가짜 출처에서 받는다."""
+    import threading
+
+    from test_ui import Api
+
+    from puddle_trader.ui.runtime import UiApp
+    from puddle_trader.ui.server import make_server
+
+    (tmp_path / "config").mkdir()
+    for name in ("app.yaml", "strategy.yaml", "risk.yaml", "favorites.yaml", "slow.yaml"):
+        (tmp_path / "config" / name).write_text((REPO / "config" / name).read_text("utf-8"),
+                                                encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", Path("config"))
+    monkeypatch.setattr(config_mod, "load_dotenv", lambda *a, **k: False)
+    for key in ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "TRADEBOT_NOTIFY", "TRADEBOT_NTFY_TOPIC"):
+        monkeypatch.delenv(key, raising=False)
+    days, closes = market(700, date(2022, 1, 3))
+    rising = closes[:-8] + [closes[-9] * (1 + 0.001 * i) for i in range(8)]   # 끝까지 오르는 장
+    data = dict.fromkeys(("QQQ", "QLD"), (days, rising))
+    data["^VIX"] = (days, [15.0] * 700)
+    data["^IRX"] = (days, [4.0] * 700)
+    source = FakeSource(data)
+    monkeypatch.setattr(prices, "default_source", lambda name="yahoo": source)
+    app = UiApp()
+    httpd = make_server(app, 0)
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
+                     daemon=True).start()
+    yield app, Api(httpd.server_address[1]), httpd.RequestHandlerClass, source, (days, closes)
+    httpd.shutdown()
+    httpd.server_close()
+    app.shutdown()
+
+
+def run_check(app, api):
+    from test_ui import wait_for
+
+    assert api.post("/api/slow/check")[1] == {"started": True}
+    wait_for(lambda: app.slow_task.snapshot()["state"] != "running")
+    return app.slow_task.snapshot()
+
+
+def test_slow_screen_shows_state_size_and_tasks(served_slow):
+    app, api, _handler, source, _market = served_slow
+    status, body = api.get("/api/slow")
+    assert status == 200 and body["pairs"][0]["trend"] is None and body["commitment"] is None
+    assert body["tasks"] == [] and body["pairs"][0]["past"] is None      # 아직 가격이 없다
+    assert api.post("/api/slow/size", {"total": 10_000_000, "max_loss": 2_000_000})[0] == 400
+    done = run_check(app, api)
+    assert done["state"] == "done" and "할 일은 없어요" in done["message"]   # 크기를 안 정했다
+    body = api.get("/api/slow")[1]
+    pair = body["pairs"][0]
+    assert pair["trend"]["state"] == "hold" and pair["trend"]["text"] == "들고 있기"
+    assert pair["trend"]["gap"] > 0 and pair["panic"]["state"] == "none"
+    assert pair["past"]["periods"][0]["max_drawdown"] < 0 and pair["past"]["worst"]["since"]
+    # 크기: 넘는 것은 거절, 맞는 것은 저장
+    status, err = api.post("/api/slow/size", {"total": 10_000_000, "max_loss": 1000,
+                                              "trend_weight": 0.9})
+    assert status == 400 and "견딜 손실" in err["error"]
+    assert api.post("/api/slow/size", {"total": "많이", "max_loss": 1})[0] == 400
+    status, saved = api.post("/api/slow/size", {"total": 10_000_000, "max_loss": 500_000,
+                                                "trend_weight": 0.02, "pledge": "끝까지 간다"})
+    assert status == 200 and saved["applied"] is True and saved["trend_weight"] == 0.02
+    c = api.get("/api/slow")[1]["commitment"]
+    assert c["trend_amount"] == 200_000 and c["pledge"] == "끝까지 간다" and c["worst_loss"] > 0
+    # 점검하면 할 일이 생긴다 (규칙은 들고 있기인데 산 적이 없다)
+    assert "할 일 1개" in run_check(app, api)["message"]
+    tasks = api.get("/api/slow")[1]["tasks"]
+    assert [t["headline"] for t in tasks] == ["QLD 를 약 20만원어치 사세요"]
+    # '했어요'
+    assert api.post("/api/slow/task", {"id": 999, "status": "done"})[0] == 400
+    assert api.post("/api/slow/task", {"id": tasks[0]["id"], "status": "sold"})[0] == 400
+    status, marked = api.post("/api/slow/task", {"id": tasks[0]["id"], "status": "done",
+                                                 "price": 101.5, "qty": 2})
+    assert status == 200 and marked["status"] == "done"
+    body = api.get("/api/slow")[1]
+    assert body["tasks"] == [] and body["recent"][0]["status"] == "done"
+    assert body["pairs"][0]["holding"]["trend"] is True
+    # 가격을 받지 못하면 점검이 실패로 끝나고 문장으로 알린다
+    source.fail = {"QQQ"}
+    failed = run_check(app, api)
+    assert failed["state"] == "error" and "점검하지 못했어요" in failed["message"]
+
+
+def test_size_can_only_be_changed_on_the_computer(served_slow):
+    app, api, handler, _source, _ = served_slow
+    run_check(app, api)
+    handler.force_remote = True                                # 다른 기기에서 온 요청처럼
+    handler.access.phone = True
+    api.post("/api/login", {"code": handler.access.code})
+    cookie = {"Cookie": api.headers["Set-Cookie"].split(";")[0]}
+    status, body = api.post("/api/slow/size", {"total": 10_000_000, "max_loss": 500_000},
+                            headers=cookie)
+    assert status == 403 and "컴퓨터" in body["error"]
+    status, body = api.get("/api/slow", headers=cookie)       # 보기는 된다
+    assert status == 200 and body["remote"] is True
