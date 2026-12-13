@@ -30,6 +30,8 @@ puddle_trader = ["db/*.sql", "db/migrations/*.sql", "ui/static/*"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+# 한 번 돌리고 마는 시험 스크립트는 검사하지 않는다 (제품 코드가 아니다).
+extend-exclude = ["research_notes"]
 
 [tool.ruff.lint]
 # ruff 버전에 따라 기본 규칙이 달라지므로 명시적으로 고정한다.
