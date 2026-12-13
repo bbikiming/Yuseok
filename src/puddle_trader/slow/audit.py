@@ -34,7 +34,7 @@ def recheck(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair,
     need = cfg.panic.lookback_days + cfg.panic.history_days + 1
     rows = conn.execute(
         "SELECT day, rule, state FROM slow_signals WHERE pair = ? AND rules_hash = ? ORDER BY day",
-        (pair.name, cfg.rules_hash())).fetchall()
+        (pair.name, cfg.rules_hash(pair))).fetchall()
     out = []
     for row in rows:
         day = date.fromisoformat(row["day"])

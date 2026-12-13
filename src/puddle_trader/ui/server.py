@@ -526,9 +526,13 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/slow/task":
             conn = app.db()
             try:
-                task = slow_ledger.mark(
-                    conn, int(_number(body.get("id"), "id")), str(body.get("status", "")),
-                    today_kst(), _optional(body.get("price")), _optional(body.get("qty")))
+                task_id, status = int(_number(body.get("id"), "id")), str(body.get("status", ""))
+                if status == "reopen":       # '안 했어요'로 적은 일을 다시 할 일로
+                    task = slow_ledger.reopen(conn, SlowConfig.load(), task_id)
+                else:
+                    task = slow_ledger.mark(conn, task_id, status, today_kst(),
+                                            _optional(body.get("price")),
+                                            _optional(body.get("qty")))
             except ValueError as exc:
                 raise ApiError(400, str(exc)) from None
             finally:
@@ -538,6 +542,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _slow_size(self, body: dict[str, Any]) -> dict[str, Any]:
         cfg = SlowConfig.load()
+        if not cfg.pairs:
+            raise ApiError(400, "config/slow.yaml 에 점검할 종목 짝(pairs)이 없어요")
         conn = self.app.db()
         try:
             worst = slow_sizing.worst_case(conn, cfg, cfg.pairs[0])

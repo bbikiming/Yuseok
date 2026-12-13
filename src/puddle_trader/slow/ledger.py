@@ -7,12 +7,11 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 
-from ..config import next_weekday
-from . import prices, rules
+from . import calendar, prices, rules
 from .daily import PairResult
-from .settings import SlowConfig
+from .settings import Pair, SlowConfig
 from .sizing import Commitment
 
 TREND, PANIC = "trend", "panic"
@@ -89,69 +88,173 @@ def _close(conn: sqlite3.Connection, task: Task, status: str, note: str) -> None
                  (status, note, task.id))
 
 
+def trade_index(task: Task, days: tuple[date, ...]) -> int | None:
+    """'했어요'로 적은 일이 어느 거래일의 종가에 이뤄진 것으로 볼지.
+
+    제때 했으면(해야 하는 날 또는 그 다음 날에 적음) 해야 하는 날의 종가. 더 늦게 적었으면
+    적은 날의 전 거래일 종가 (미국장은 한국 날짜로 다음 날 아침에 끝난다). 그날의 가격이
+    아직 없으면 None (가격이 들어오면 반영된다).
+    """
+    if task.done_day is None:
+        return None
+    if task.done_day <= task.due_day + timedelta(days=1):
+        return next((i for i, d in enumerate(days) if d >= task.due_day), None)
+    before = [i for i, d in enumerate(days) if d < task.done_day]
+    return before[-1] if before else None
+
+
+def declined(conn: sqlite3.Connection) -> list[Task]:
+    """'안 했어요'로 적은 채 남아 있는 일 (그 주머니에서 그 뒤에 다른 일이 없는 것)."""
+    rows = conn.execute(
+        "SELECT * FROM slow_tasks t WHERE status = 'skipped' AND NOT EXISTS ("
+        "SELECT 1 FROM slow_tasks n WHERE n.pair = t.pair AND n.sleeve = t.sleeve AND n.id > t.id"
+        ") ORDER BY id").fetchall()
+    return [_task(r) for r in rows]
+
+
+def _answered(conn: sqlite3.Connection, pair: str, sleeve: str) -> Task | None:
+    """이 주머니에서 사람이 마지막으로 답한 일 ('했어요' 또는 '안 했어요')."""
+    row = conn.execute(
+        "SELECT * FROM slow_tasks WHERE pair = ? AND sleeve = ? AND status IN ('done','skipped') "
+        "ORDER BY id DESC LIMIT 1", (pair, sleeve)).fetchone()
+    return _task(row) if row else None
+
+
+def _declined(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair, sleeve: str,
+              action: str, by_rule: bool = True) -> bool:
+    """사람이 '안 했어요'라고 답한 일을 날마다 다시 만들지 않는다.
+
+    추세 규칙 때문에 생긴 일은 규칙의 상태가 한 번 반대로 갔다가 돌아오면 새 신호로 보고
+    다시 만든다. 그 밖의 일은 사람이 다시 열 때까지 그대로 둔다.
+    """
+    last = _answered(conn, pair.name, sleeve)
+    if last is None or last.status != "skipped" or last.action != action:
+        return False
+    if sleeve != TREND or not by_rule:
+        return True
+    opposite = rules.CASH if action == BUY else rules.HOLD
+    flipped = conn.execute(
+        "SELECT 1 FROM slow_signals WHERE rule = 'trend' AND pair = ? AND rules_hash = ? "
+        "AND day > ? AND state = ? LIMIT 1",
+        (pair.name, cfg.rules_hash(pair), last.signal_day.isoformat(), opposite)).fetchone()
+    return flipped is None
+
+
 def plan(conn: sqlite3.Connection, cfg: SlowConfig, result: PairResult,
          commitment: Commitment | None) -> list[Task]:
-    """점검 결과로 새로 생긴 할 일을 만든다. 크기를 정하지 않았으면 만들지 않는다."""
+    """점검 결과로 새로 생긴 할 일을 만든다. 크기를 정하지 않았으면 만들지 않는다.
+
+    사는 일은 그 주머니의 비중이 0보다 클 때만 만든다. 파는 일은 들고 있으면 비중과
+    상관없이 만든다 (비중을 0으로 줄인 뒤에도 들고 있는 것을 잊지 않게).
+    """
     if commitment is None or result.day is None:
         return []
     pair, day = result.pair, result.day
-    due = next_weekday(day)
+    due = calendar.next_market_day(day, cfg.calendar)
     new: list[Task] = []
 
     # ---- 추세 주머니: 규칙의 상태와 내가 한 일을 맞춘다 ---------------------------
-    if result.trend is not None and commitment.trend_weight > 0:
-        want_hold = result.trend.state == rules.HOLD
+    if result.trend is not None:
+        on = commitment.trend_weight > 0
+        rule_hold = result.trend.state == rules.HOLD
+        want_hold = rule_hold and on
         held = holding(conn, pair.name, TREND)
         pending = _last(conn, pair.name, TREND, "pending")
         if pending and (pending.action == BUY) != want_hold:
-            _close(conn, pending, "superseded", "하기 전에 규칙의 상태가 다시 바뀌었어요")
+            _close(conn, pending, "superseded",
+                   "하기 전에 규칙의 상태가 다시 바뀌었어요" if on
+                   else "하기 전에 추세 주머니의 크기를 0으로 정했어요")
             pending = None
         if pending is None:
-            changed = result.trend_changed[-1][0] if result.trend_changed else day
-            if want_hold and held is None:
-                why = ("추세 신호가 '들고 있기'로 바뀌었어요" if result.trend_changed
+            fresh = bool(result.trend_changed)
+            changed = result.trend_changed[-1][0] if fresh else day
+            if want_hold and held is None and not _declined(conn, cfg, pair, TREND, BUY):
+                why = ("추세 신호가 '들고 있기'로 바뀌었어요" if fresh
                        else "규칙은 지금 '들고 있기'예요 (아직 사지 않았어요)")
                 t = _add(conn, pair.name, TREND, BUY, pair.hold, commitment.trend_amount,
                          changed, due, why, late=changed < day)
                 new += [t] if t else []
-            elif not want_hold and held is not None:
-                why = ("추세 신호가 '현금으로 있기'로 바뀌었어요" if result.trend_changed
-                       else "규칙은 지금 '현금으로 있기'예요 (아직 팔지 않았어요)")
-                t = _add(conn, pair.name, TREND, SELL, pair.hold, None, changed, due, why,
+            elif not want_hold and held is not None \
+                    and not _declined(conn, cfg, pair, TREND, SELL, by_rule=not rule_hold):
+                if rule_hold:
+                    why, changed = "추세 주머니의 크기를 0으로 정했어요 (아직 들고 있어요)", day
+                elif fresh:
+                    why = "추세 신호가 '현금으로 있기'로 바뀌었어요"
+                else:
+                    why = "규칙은 지금 '현금으로 있기'예요 (아직 팔지 않았어요)"
+                t = _add(conn, pair.name, TREND, SELL, held.symbol, None, changed, due, why,
                          late=changed < day)
                 new += [t] if t else []
 
     # ---- 공포 주간 주머니 -----------------------------------------------------
-    if commitment.panic_weight > 0:
-        signal = prices.load(conn, pair.signal)
-        index = {d: i for i, d in enumerate(signal.days)}
-        today_i = index.get(day)
-        pending = _last(conn, pair.name, PANIC, "pending")
-        if pending and pending.action == BUY and today_i is not None:
-            waited = today_i - index.get(pending.signal_day, today_i)
-            if waited > PANIC_BUY_GRACE_DAYS:
-                _close(conn, pending, "expired",
-                       "사흘 넘게 지나서 버렸어요 (한 주의 절반이 지났어요)")
-                pending = None
-        held = holding(conn, pair.name, PANIC)
-        if result.panic_days and held is None and pending is None:
-            sig = result.panic_days[-1]
-            waited = (today_i - index[sig]) if today_i is not None and sig in index else 0
-            if waited <= PANIC_BUY_GRACE_DAYS:
-                why = f"공포 주간 신호가 났어요. {cfg.panic.hold_days}거래일 뒤에 팝니다"
-                t = _add(conn, pair.name, PANIC, BUY, pair.panic_symbol,
-                         commitment.panic_amount, sig, due, why, late=waited > 0)
-                new += [t] if t else []
-        if held is not None and pending is None and today_i is not None:
-            bought = held.done_day or held.due_day
-            passed = sum(1 for d in signal.days if bought < d <= day)   # 산 날 뒤의 거래일 수
-            if passed >= cfg.panic.hold_days - 1:
-                why = f"공포 주간에 산 지 {cfg.panic.hold_days}거래일이 돼요. 규칙은 파는 것입니다"
-                t = _add(conn, pair.name, PANIC, SELL, held.symbol, None, day, due, why,
-                         late=passed >= cfg.panic.hold_days)
-                new += [t] if t else []
+    signal = prices.load(conn, pair.signal)
+    index = {d: i for i, d in enumerate(signal.days)}
+    today_i = index.get(day)
+    pending = _last(conn, pair.name, PANIC, "pending")
+    if pending and pending.action == BUY and today_i is not None:
+        waited = today_i - index.get(pending.signal_day, today_i)
+        if commitment.panic_weight <= 0:
+            _close(conn, pending, "superseded", "하기 전에 공포 주간 주머니를 껐어요")
+            pending = None
+        elif waited > PANIC_BUY_GRACE_DAYS:
+            _close(conn, pending, "expired",
+                   "사흘 넘게 지나서 버렸어요 (한 주의 절반이 지났어요)")
+            pending = None
+    held = holding(conn, pair.name, PANIC)
+    if commitment.panic_weight > 0 and result.panic_days and held is None and pending is None:
+        sig = result.panic_days[-1]
+        waited = (today_i - index[sig]) if today_i is not None and sig in index else 0
+        if waited <= PANIC_BUY_GRACE_DAYS:
+            why = f"공포 주간 신호가 났어요. {cfg.panic.hold_days}거래일 뒤에 팝니다"
+            t = _add(conn, pair.name, PANIC, BUY, pair.panic_symbol,
+                     commitment.panic_amount, sig, due, why, late=waited > 0)
+            new += [t] if t else []
+    if held is not None and pending is None and today_i is not None \
+            and not _declined(conn, cfg, pair, PANIC, SELL):
+        bought = trade_index(held, signal.days)       # 산 것으로 보는 거래일 (아직 없으면 None)
+        passed = today_i - bought if bought is not None else -1
+        if passed >= cfg.panic.hold_days - 1:
+            why = f"공포 주간에 산 지 {cfg.panic.hold_days}거래일이 돼요. 규칙은 파는 것입니다"
+            t = _add(conn, pair.name, PANIC, SELL, held.symbol, None, day, due, why,
+                     late=passed >= cfg.panic.hold_days)
+            new += [t] if t else []
     conn.commit()
     return new
+
+
+def reopen(conn: sqlite3.Connection, cfg: SlowConfig, task_id: int) -> Task:
+    """'안 했어요'로 적은 일을 다시 할 일로 되돌린다.
+
+    그 주머니의 가장 마지막 일이고, 규칙이 아직 그 일을 하라고 할 때만 된다.
+    """
+    row = conn.execute("SELECT * FROM slow_tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"{task_id}번 할 일이 없어요")
+    task = _task(row)
+    if task.status != "skipped":
+        raise ValueError(f"{task_id}번은 '안 했어요'로 적은 일이 아니에요 ({task.status})")
+    newer = conn.execute("SELECT 1 FROM slow_tasks WHERE pair = ? AND sleeve = ? AND id > ?",
+                         (task.pair, task.sleeve, task.id)).fetchone()
+    if newer:
+        raise ValueError("그 뒤에 같은 주머니의 다른 일이 있어서 다시 열 수 없어요")
+    pair = next((p for p in cfg.pairs if p.name == task.pair), None)
+    if pair is None:
+        raise ValueError(f"설정에 '{task.pair}' 짝이 없어요")
+    if task.sleeve == TREND:
+        state = conn.execute(
+            "SELECT state FROM slow_signals WHERE rule = 'trend' AND pair = ? AND rules_hash = ? "
+            "ORDER BY day DESC LIMIT 1", (pair.name, cfg.rules_hash(pair))).fetchone()
+        if task.action == BUY and (state is None or state[0] != rules.HOLD):
+            raise ValueError("규칙이 지금은 '현금으로 있기'라서 이 일은 필요 없어요")
+    elif task.action == BUY:
+        days = prices.load(conn, pair.signal).days
+        waited = sum(1 for d in days if d > task.signal_day)
+        if waited > PANIC_BUY_GRACE_DAYS:
+            raise ValueError("신호가 난 지 사흘이 넘어서 다시 열 수 없어요 (규칙에서 벗어나요)")
+    conn.execute("UPDATE slow_tasks SET status = 'pending', late = 1, note = '' WHERE id = ?",
+                 (task.id,))
+    conn.commit()
+    return _task(conn.execute("SELECT * FROM slow_tasks WHERE id = ?", (task.id,)).fetchone())
 
 
 def mark(conn: sqlite3.Connection, task_id: int, status: str, today: date,

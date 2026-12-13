@@ -8,7 +8,7 @@ import json
 import threading
 import time
 from collections import deque
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -130,6 +130,8 @@ class UiApp:
         self.backfill_task = Task()
         self.backtest_task = Task()
         self.slow_task = Task()
+        self._slow_retry_at: datetime | None = None    # 자동 점검을 못 했을 때 다시 해 볼 시각
+        self.slow_now_fn = lambda: datetime.now(timezone.utc)   # 점검이 쓰는 시계
         self._stop = threading.Event()
         self._scanner: Scanner | None = None
         self._session_events: deque[dict[str, str]] = deque(maxlen=50)
@@ -545,10 +547,14 @@ class UiApp:
         return self.backtest_task.start(work)
 
     # ---- 하루 한 번 점검 ("천천히") ----------------------------------------------
-    def start_slow_check(self) -> bool:
-        """일별 가격을 받아 두 규칙을 점검하고, 할 일이 생기면 알린다. 주문은 넣지 않는다."""
-        from datetime import timezone
+    SLOW_RETRY_MINUTES = 30
 
+    def start_slow_check(self, auto_now: datetime | None = None) -> bool:
+        """일별 가격을 받아 두 규칙을 점검하고, 할 일이 생기면 알린다. 주문은 넣지 않는다.
+
+        auto_now: 정해 둔 시각의 자동 점검이면 그때의 한국 시각. 점검이 끝까지 됐을 때만
+        '오늘은 했다'고 적는다. 못 했으면 조금 뒤에 다시 하고, 그날 처음 한 번은 알린다.
+        """
         from ..config import today_kst
         from ..slow import prices, runner
         from ..slow.settings import SlowConfig
@@ -556,25 +562,55 @@ class UiApp:
         def work(task: Task) -> None:
             cfg = SlowConfig.load()
             task.set(message="일별 가격을 받는 중…")
-            conn = self.db()
             try:
-                out = runner.run(conn, cfg, prices.default_source(cfg.source),
-                                 datetime.now(timezone.utc), today_kst())
-            finally:
-                conn.close()
+                conn = self.db()
+                try:
+                    out = runner.run(conn, cfg, prices.default_source(cfg.source),
+                                     self.slow_now_fn(), today_kst())
+                finally:
+                    conn.close()
+            except Exception as exc:
+                self._slow_auto_failed(auto_now, f"점검하다가 문제가 생겼어요 ({exc})")
+                raise
             if not out.result.ok:
-                task.set("error", runner.lines(out, cfg)[0])
+                reason = runner.lines(out, cfg)[0]
+                task.set("error", reason)
+                self._slow_auto_failed(auto_now, reason)
                 return
             for title, body in out.notices:
                 self.notifier.submit("alert", title, body)
             n = len(out.new_tasks)
-            task.set("done", f"점검했어요. 새로 생긴 할 일 {n}개" if n
-                     else "점검했어요. 새로 생긴 할 일은 없어요")
+            done = (f"점검했어요. 새로 생긴 할 일 {n}개" if n
+                    else "점검했어요. 새로 생긴 할 일은 없어요")
+            if out.result.incomplete:
+                why = "; ".join(note for r in out.result.pairs for note in r.notes)
+                task.set("done", done + ". 다만 최신 값이 아직 다 들어오지 않았어요. 조금 뒤에 "
+                                        "다시 점검해 주세요")
+                self._slow_auto_failed(auto_now, why)
+                return
+            if auto_now is not None:
+                self._slow_retry_at = None
+                self.update_state(slow_auto_day=auto_now.date().isoformat())
+            task.set("done", done)
 
         return self.slow_task.start(work)
 
+    def _slow_auto_failed(self, auto_now: datetime | None, reason: str) -> None:
+        """자동 점검을 끝까지 못 했다. 조금 뒤에 다시 하고, 그날 처음 한 번만 알린다."""
+        if auto_now is None:
+            return
+        self._slow_retry_at = auto_now + timedelta(minutes=self.SLOW_RETRY_MINUTES)
+        day = auto_now.date().isoformat()
+        if self.load_state().get("slow_auto_fail_day") == day:
+            return
+        self.update_state(slow_auto_fail_day=day)
+        self.notifier.submit(
+            "alert", "[확인 필요] 오늘 자동 점검을 끝내지 못했어요",
+            f"{reason[:300]} {self.SLOW_RETRY_MINUTES}분마다 다시 해 봅니다. 되면 따로 알리지 "
+            "않고, 할 일이 있을 때만 알려요. 점검이 되기 전에는 오늘의 판단이 없습니다.")
+
     def slow_due(self, now: datetime | None = None) -> bool:
-        """정해 둔 시각이 지났고 오늘 아직 스스로 점검하지 않았는가 (한국 시간 기준)."""
+        """정해 둔 시각이 지났고 오늘 아직 스스로 점검을 끝내지 않았는가 (한국 시간 기준)."""
         from ..config import _KST
         from ..slow.settings import SlowConfig
 
@@ -584,7 +620,10 @@ class UiApp:
             return False
         if now.time() < cfg.check_time:
             return False
-        return self.load_state().get("slow_auto_day") != now.date().isoformat()
+        if self.load_state().get("slow_auto_day") == now.date().isoformat():
+            return False
+        retry_at = self._slow_retry_at
+        return retry_at is None or now >= retry_at or now.date() != retry_at.date()
 
     def slow_tick(self, now: datetime | None = None) -> bool:
         """자동 점검을 할 때가 됐으면 시작한다. 켜져 있지 않던 날은 다음에 켤 때 따라잡는다."""
@@ -592,9 +631,7 @@ class UiApp:
 
         if not self.slow_due(now):
             return False
-        day = (now or datetime.now(_KST)).astimezone(_KST).date().isoformat()
-        self.update_state(slow_auto_day=day)
-        return self.start_slow_check()
+        return self.start_slow_check((now or datetime.now(_KST)).astimezone(_KST))
 
     def start_slow_schedule(self, every_seconds: float = 60.0) -> None:
         """화면이 켜져 있는 동안 1분마다 자동 점검할 때인지 본다."""

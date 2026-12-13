@@ -19,7 +19,7 @@ def _past(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair) -> dict[str, An
                         (pair.signal,)).fetchone()
     if not last or not last[0]:
         return None
-    key = (pair, last[0], last[1], cfg.rules_hash(), cfg.switch_cost, cfg.expense)
+    key = (pair, last[0], last[1], cfg.rules_hash(pair), cfg.switch_cost, cfg.expense)
     if key not in _cache:
         _cache.clear()
         try:
@@ -140,7 +140,7 @@ def overview(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> dict[str
             row = conn.execute(
                 "SELECT day, state, detail_json FROM slow_signals WHERE rule = ? AND pair = ? "
                 "AND rules_hash = ? ORDER BY day DESC LIMIT 1",
-                (rule, pair.name, cfg.rules_hash())).fetchone()
+                (rule, pair.name, cfg.rules_hash(pair))).fetchone()
             if row:
                 detail = json.loads(row["detail_json"])
                 item[key] = dict(detail, state=row["state"], day=row["day"])
@@ -151,7 +151,12 @@ def overview(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> dict[str
             t["gap"] = t["close"] / t["average"] - 1
         pairs.append(item)
     pending = [_task(t) for t in reversed(ledger.tasks(conn, "pending"))]
+    latest = max((p["day"] for p in pairs if p["day"]), default="")
+    for t in pending:                    # 해야 하는 날의 종가가 이미 지났는가
+        t["overdue"] = bool(latest) and latest >= t["due_day"]
     recent = [_task(t) for t in ledger.tasks(conn, limit=12) if t.status != "pending"]
+    # '안 했어요'로 적어서 다시 알리지 않고 있는 일 (주머니의 마지막 일일 때만 되돌릴 수 있다)
+    declined = [_task(t) for t in ledger.declined(conn)]
     current = sizing.current(conn, today)
     follow = track.follow(conn, cfg, cfg.pairs[0], current) if cfg.pairs else None
     done_count = sum(1 for t in ledger.tasks(conn, "done", limit=1000)
@@ -171,7 +176,8 @@ def overview(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> dict[str
                         follow["days"] if follow else 0, done_count),
         "commitment": _commitment(current, worst_obj),
         "waiting": _commitment(sizing.waiting(conn, today), worst_obj),
-        "tasks": pending, "recent": recent,
+        "tasks": pending, "recent": recent, "declined": declined,
+        "extra_pairs": list(cfg.extra_pairs),
         "rules": {"sma_days": cfg.trend.sma_days, "lookback_days": cfg.panic.lookback_days,
                   "percentile": cfg.panic.percentile, "vix_min": cfg.panic.vix_min,
                   "hold_days": cfg.panic.hold_days, "switch_cost": cfg.switch_cost},

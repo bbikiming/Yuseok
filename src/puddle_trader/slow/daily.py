@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from . import prices, rules
+from . import calendar, prices, rules
 from .settings import Pair, SlowConfig
 
 TREND, PANIC = "trend", "panic_week"
@@ -35,6 +35,7 @@ class CheckResult:
     ok: bool
     failed: dict[str, str] = field(default_factory=dict)     # 받지 못한 종목 → 이유
     pairs: list[PairResult] = field(default_factory=list)
+    incomplete: bool = False  # 나와 있어야 하는 값이 아직 없다 (나중에 다시 점검해야 한다)
 
 
 def _last_state(conn: sqlite3.Connection, rule: str, pair: str,
@@ -65,9 +66,8 @@ def evaluate(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair) -> PairResul
     if not len(signal):
         out.notes.append(f"{pair.signal} 의 가격이 없어요")
         return out
-    h = cfg.rules_hash()
+    h = cfg.rules_hash(pair)
     last = _last_state(conn, TREND, pair.name, h)
-    last_panic = _last_state(conn, PANIC, pair.name, h)
     out.first_run = last is None
     todo = [d for d in signal.days if last is None or d > last[0]]
     if last is None:
@@ -82,12 +82,17 @@ def evaluate(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair) -> PairResul
             if previous is not None and t.state != previous:
                 out.trend_changed.append((day, t.state))
             previous = t.state
-        if last_panic is None or day > last_panic[0]:
-            p = rules.panic_week(closes[-need:], fear.value_on(day), cfg.panic)
-            if p is not None:
-                _save(conn, day, PANIC, pair.name, p.state, asdict(p), h)
-                if p.signal:
-                    out.panic_days.append(day)
+    # 공포 주간은 추세와 따로 센다. 공포 지수가 없는 날은 기록하지 않고 다음 점검 때 다시
+    # 계산한다 ('신호 없음'으로 적어 버리면 그날의 신호를 영영 놓친다).
+    for day in _panic_todo(conn, pair.name, h, signal.days):
+        vix = fear.value_on(day)
+        if vix is None:
+            continue
+        p = rules.panic_week(signal.upto(day).closes[-need:], vix, cfg.panic)
+        if p is not None:
+            _save(conn, day, PANIC, pair.name, p.state, asdict(p), h)
+            if p.signal:
+                out.panic_days.append(day)
     conn.commit()
     out.day = signal.days[-1]
     closes = signal.closes
@@ -97,8 +102,22 @@ def evaluate(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair) -> PairResul
         out.notes.append(f"{pair.signal} 의 기록이 {cfg.trend.sma_days}거래일보다 적어서 "
                          "추세를 판단할 수 없어요")
     if out.panic is not None and out.panic.vix is None:
-        out.notes.append("그날의 공포 지수를 받지 못했어요. 공포 주간 신호는 내지 않았습니다")
+        out.notes.append("그날의 공포 지수가 아직 없어요. 공포 주간은 판단하지 않았고, 다음 "
+                         "점검 때 그날 것부터 다시 계산합니다")
     return out
+
+
+def _panic_todo(conn: sqlite3.Connection, pair: str, rules_hash: str,
+                days: tuple[date, ...]) -> list[date]:
+    """공포 주간을 아직 기록하지 않은 거래일. 처음이면 가장 최근 날 하나."""
+    first = conn.execute("SELECT MIN(day) FROM slow_signals WHERE pair = ? AND rules_hash = ?",
+                         (pair, rules_hash)).fetchone()[0]
+    if first is None:
+        return list(days[-1:])
+    done = {r[0] for r in conn.execute(
+        "SELECT day FROM slow_signals WHERE rule = ? AND pair = ? AND rules_hash = ?",
+        (PANIC, pair, rules_hash))}
+    return [d for d in days if d.isoformat() >= first and d.isoformat() not in done]
 
 
 def check(conn: sqlite3.Connection, cfg: SlowConfig, source: prices.PriceSource,
@@ -108,8 +127,17 @@ def check(conn: sqlite3.Connection, cfg: SlowConfig, source: prices.PriceSource,
     needed = {pair.signal for pair in cfg.pairs} | {cfg.fear_index}
     if any(s in failed for s in needed):
         return CheckResult(ok=False, failed=failed)
-    return CheckResult(ok=True, failed=failed,
-                       pairs=[evaluate(conn, cfg, pair) for pair in cfg.pairs])
+    result = CheckResult(ok=True, failed=failed,
+                         pairs=[evaluate(conn, cfg, pair) for pair in cfg.pairs])
+    expected = calendar.last_finished_day(now, cfg.calendar)
+    for r in result.pairs:
+        if expected and r.day and r.day < expected:
+            result.incomplete = True
+            r.notes.append(f"{expected} 의 종가가 아직 들어오지 않았어요 (받은 마지막 날은 "
+                           f"{r.day}). 조금 뒤에 다시 점검해 주세요")
+        if r.panic is not None and r.panic.vix is None:
+            result.incomplete = True
+    return result
 
 
 # ---- 한국어 문장 ---------------------------------------------------------------
@@ -161,6 +189,9 @@ def sentences(result: CheckResult, cfg: SlowConfig) -> list[str]:
     if result.failed:
         lines.append(f"참고: {', '.join(sorted(result.failed))} 의 가격은 받지 못했어요 "
                      "(판단에는 쓰이지 않습니다).")
+    if cfg.extra_pairs:
+        lines.append(f"참고: config/slow.yaml 의 짝 가운데 첫 번째만 점검해요 "
+                     f"({', '.join(cfg.extra_pairs)} 는 쓰지 않습니다).")
     lines.append("이 프로그램은 알려 주기만 합니다. 주문은 직접 넣는 것이고, "
                  "넣을지도 직접 정합니다.")
     return lines

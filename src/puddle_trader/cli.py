@@ -828,6 +828,9 @@ def slow_size(
     from .slow.settings import SlowConfig
 
     cfg = SlowConfig.load()
+    if not cfg.pairs:
+        typer.echo("config/slow.yaml 에 점검할 종목 짝(pairs)이 없어요.")
+        raise typer.Exit(1)
     conn = _open_db()
     try:
         pair = cfg.pairs[0]
@@ -882,6 +885,7 @@ def slow_tasks() -> None:
     conn = _open_db()
     try:
         items = ledger.tasks(conn, limit=20)
+        open_again = {t.id for t in ledger.declined(conn)}
     finally:
         conn.close()
     if not items:
@@ -892,6 +896,9 @@ def slow_tasks() -> None:
         late = " (늦음)" if t.late else ""
         typer.echo(f"{t.id:3d}번 [{label.get(t.status, t.status)}] {t.due_day} "
                    f"{ledger.headline(t)}{late} · {t.reason}")
+        if t.id in open_again:
+            typer.echo("      규칙과 다르게 가고 있어요. 마음이 바뀌면 "
+                       f"`tradebot slow reopen {t.id}`")
 
 
 @slow_app.command("done")
@@ -916,6 +923,26 @@ def slow_done(
         conn.close()
     typer.echo(f"{task.id}번을 {'하지 않은 것으로' if skip else '한 것으로'} 적었어요: "
                f"{ledger.headline(task)}")
+    if skip:
+        typer.echo("  규칙의 상태가 다시 바뀌기 전에는 같은 일을 또 만들지 않아요. 마음이 바뀌면 "
+                   f"`tradebot slow reopen {task.id}`")
+
+
+@slow_app.command("reopen")
+def slow_reopen(task_id: int) -> None:
+    """'안 했어요'로 적은 일을 다시 할 일로 되돌린다 (규칙이 아직 그 일을 하라고 할 때만)."""
+    from .slow import ledger
+    from .slow.settings import SlowConfig
+
+    conn = _open_db()
+    try:
+        task = ledger.reopen(conn, SlowConfig.load(), task_id)
+    except ValueError as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(1) from None
+    finally:
+        conn.close()
+    typer.echo(f"{task.id}번을 다시 할 일로 되돌렸어요: {ledger.headline(task)}")
 
 
 @slow_app.command("history")

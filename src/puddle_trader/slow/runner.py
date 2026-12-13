@@ -80,6 +80,11 @@ def run(conn: sqlite3.Connection, cfg: SlowConfig, source: prices.PriceSource, n
             if mark_set(conn, f"audit:{m.day}:{m.rule}", f"{m.recorded}->{m.recomputed}"):
                 out.notices.append(audit_notice(m))
     out.waiting = [t for t in ledger.tasks(conn, "pending") if t.id in before]
+    # 해야 하는 날의 종가가 지나도록 하지 않은 일은 한 번만 더 알린다. 그 뒤로는 화면에만 남긴다.
+    latest = max((r.day for r in out.result.pairs if r.day), default=None)
+    for t in out.waiting:
+        if latest and latest >= t.due_day and mark_set(conn, f"remind:{t.id}", today.isoformat()):
+            out.notices.append(remind_notice(t, practice))
     for t in out.new_tasks:
         title, body = ledger.notice(t)
         out.notices.append((title.replace("[할 일 있음]", "[연습 · 할 일 있음]") if practice
@@ -94,6 +99,15 @@ def run(conn: sqlite3.Connection, cfg: SlowConfig, source: prices.PriceSource, n
                 deepest = None
             out.notices.append(loss_notice(c, f["mine"].value, deepest))
     return out
+
+
+def remind_notice(t: ledger.Task, practice: bool) -> tuple[str, str]:
+    tag = "[연습 · 밀린 할 일]" if practice else "[밀린 할 일]"
+    return (f"{tag} {ledger.headline(t)}",
+            f"{t.due_day} 에 하는 것이 규칙이었는데 아직 '했어요'가 없어요. 늦었지만 규칙은 "
+            "그대로예요. 하셨으면 화면에서 '했어요'를, 하지 않기로 했으면 '안 했어요'를 눌러 "
+            "주세요. 이 일은 다시 알리지 않고 화면에만 남겨 둡니다. 이 프로그램은 주문을 넣지 "
+            "않습니다.")
 
 
 def audit_notice(m: audit.Mismatch) -> tuple[str, str]:

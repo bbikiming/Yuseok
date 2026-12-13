@@ -29,7 +29,8 @@ from puddle_trader.slow.settings import Pair, SlowConfig
 
 REPO = Path(__file__).resolve().parents[1]
 PAIR = Pair("나스닥100", "QQQ", "QLD", 2, "QQQ")
-CFG = SlowConfig(pairs=(PAIR,), trend_published=date(2016, 3, 3))
+# 시험용 시장은 평일마다 열린다 (미국 휴장일 달력은 따로 시험한다)
+CFG = SlowConfig(pairs=(PAIR,), trend_published=date(2016, 3, 3), calendar="weekdays")
 NY = "America/New_York"
 
 
@@ -338,7 +339,7 @@ def test_missing_fear_index_for_the_day_gives_no_panic_signal_and_says_so(conn):
     res = daily.check(conn, CFG, src, after_close(days[319]))
     r = res.pairs[0]
     assert r.panic.weak_week and r.panic.vix is None and not r.panic.signal
-    assert "공포 지수를 받지 못했어요" in "\n".join(daily.sentences(res, CFG))
+    assert "공포 지수가 아직 없어요" in "\n".join(daily.sentences(res, CFG))
 
 
 def test_todays_unfinished_bar_does_not_change_the_state(conn):
@@ -357,7 +358,11 @@ def test_shipped_config_uses_the_tested_numbers():
     assert cfg.pairs[0].signal == "QQQ" and cfg.pairs[0].leverage == 2
     assert cfg.symbols() == ["QQQ", "QLD", "^VIX", "^IRX"]
     changed = SlowConfig.from_dict({"rules": {"trend": {"sma_days": 150}}})
-    assert changed.rules_hash() != cfg.rules_hash()                # 규칙을 바꾸면 지문이 바뀐다
+    pair = cfg.pairs[0]
+    assert changed.rules_hash(pair) != cfg.rules_hash(pair)        # 규칙을 바꾸면 지문이 바뀐다
+    other = Pair(pair.name, "SPY", pair.hold, pair.leverage, pair.panic_hold)
+    assert cfg.rules_hash(other) != cfg.rules_hash(pair)      # 판단용 종목을 바꿔도 바뀐다
+    assert cfg.calendar == "us" and cfg.extra_pairs == ()
 
 
 def test_commands_print_plain_sentences(tmp_path, monkeypatch):
@@ -655,6 +660,7 @@ def served_slow(tmp_path, monkeypatch):
     source = FakeSource(data)
     monkeypatch.setattr(prices, "default_source", lambda name="yahoo": source)
     app = UiApp()
+    app.slow_now_fn = lambda: after_close(days[-1])           # 가짜 시장의 마지막 날 장이 끝난 뒤
     httpd = make_server(app, 0)
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
                      daemon=True).start()
@@ -726,6 +732,24 @@ def test_slow_screen_shows_state_size_and_tasks(served_slow):
     source.fail = {"QQQ"}
     failed = run_check(app, api)
     assert failed["state"] == "error" and "점검하지 못했어요" in failed["message"]
+
+
+def test_a_skipped_task_is_listed_and_can_be_reopened_from_the_screen(served_slow):
+    app, api, _handler, _source, _ = served_slow
+    run_check(app, api)
+    api.post("/api/slow/size", {"total": 10_000_000, "max_loss": 500_000, "trend_weight": 0.02})
+    assert "할 일 1개" in run_check(app, api)["message"]
+    task = api.get("/api/slow")[1]["tasks"][0]
+    assert api.post("/api/slow/task", {"id": task["id"], "status": "skipped"})[0] == 200
+    assert "할 일은 없어요" in run_check(app, api)["message"]          # 날마다 다시 만들지 않는다
+    body = api.get("/api/slow")[1]
+    assert body["tasks"] == [] and [t["id"] for t in body["declined"]] == [task["id"]]
+    status, back = api.post("/api/slow/task", {"id": task["id"], "status": "reopen"})
+    assert status == 200 and back["status"] == "pending"
+    body = api.get("/api/slow")[1]
+    assert [t["id"] for t in body["tasks"]] == [task["id"]] and body["declined"] == []
+    assert body["tasks"][0]["late"] is True
+    assert api.post("/api/slow/task", {"id": task["id"], "status": "reopen"})[0] == 400
 
 
 def test_size_can_only_be_changed_on_the_computer(served_slow):
@@ -928,3 +952,206 @@ def test_scheduled_check_runs_once_a_day_after_the_set_time(served_slow):
     wait_for(lambda: app.slow_task.snapshot()["state"] != "running")
     app.demo = True
     assert app.slow_due(datetime(2026, 12, 18, 13, 0, tzinfo=kst)) is False  # 데모에서는 안 한다
+
+
+def test_a_failed_scheduled_check_is_retried_and_reported_once(served_slow):
+    from test_ui import wait_for
+
+    app, _api, _handler, source, (days, _closes) = served_slow
+    sent: list[str] = []
+    app.notifier.submit = lambda kind, title, body, link=None: sent.append(title) or True
+    kst = timezone(timedelta(hours=9))
+
+    def tick(hour: int, minute: int) -> bool:
+        started = app.slow_tick(datetime(2026, 12, 14, hour, minute, tzinfo=kst))
+        wait_for(lambda: app.slow_task.snapshot()["state"] != "running")
+        return started
+
+    source.fail = {"QQQ"}                                   # 가격을 받지 못하는 아침
+    assert tick(7, 31) is True and app.slow_task.snapshot()["state"] == "error"
+    assert sent == ["[확인 필요] 오늘 자동 점검을 끝내지 못했어요"]
+    assert tick(7, 45) is False                             # 30분 안에는 다시 하지 않는다
+    assert tick(8, 2) is True and len(sent) == 1            # 다시 해 보지만 알림은 하루 한 번
+    # 가격은 받았지만 나와 있어야 하는 종가가 아직 없다: 이것도 끝난 것으로 치지 않는다
+    source.fail = set()
+    app.slow_now_fn = lambda: after_close(days[-1] + timedelta(days=7))
+    assert tick(8, 40) is True
+    assert "아직 다 들어오지 않았어요" in app.slow_task.snapshot()["message"]
+    assert app.load_state().get("slow_auto_day") is None
+    app.slow_now_fn = lambda: after_close(days[-1])         # 이제 제대로 된다
+    assert tick(9, 15) is True and app.slow_task.snapshot()["state"] == "done"
+    assert app.load_state()["slow_auto_day"] == "2026-12-14" and len(sent) == 1
+    assert tick(10, 0) is False
+
+
+# ---- 다시 점검하며 찾은 것들 -----------------------------------------------------------
+def test_us_calendar_skips_the_scheduled_market_holidays():
+    from puddle_trader.slow import calendar
+
+    assert date(2026, 4, 3) in calendar.us_holidays(2026)             # 성금요일
+    assert date(2026, 11, 26) in calendar.us_holidays(2026)           # 추수감사절
+    assert date(2022, 6, 20) in calendar.us_holidays(2022)            # 일요일의 준틴스는 월요일로
+    assert date(2021, 6, 18) not in calendar.us_holidays(2021)        # 2022년부터 쉰다
+    assert calendar.is_market_day(date(2021, 12, 31))                 # 토요일의 새해는 안 옮긴다
+    assert calendar.next_market_day(date(2026, 12, 24)) == date(2026, 12, 28)    # 성탄절·주말
+    assert calendar.next_market_day(date(2026, 12, 24), "weekdays") == date(2026, 12, 25)
+    # 지금 종가가 나와 있어야 하는 가장 최근 거래일 (뉴욕 16:20 이 지나야 오늘)
+    utc = timezone.utc
+    assert calendar.last_finished_day(datetime(2026, 12, 11, 21, 30, tzinfo=utc)) == date(
+        2026, 12, 11)
+    assert calendar.last_finished_day(datetime(2026, 12, 11, 21, 10, tzinfo=utc)) == date(
+        2026, 12, 10)
+    assert calendar.last_finished_day(datetime(2026, 12, 14, 3, 0, tzinfo=utc)) == date(
+        2026, 12, 11)                                                 # 일요일 밤(뉴욕)
+    assert calendar.last_finished_day(datetime(2026, 12, 14, 3, 0, tzinfo=utc), "weekdays") is None
+
+
+def test_check_says_when_the_latest_close_has_not_arrived(conn):
+    us = SlowConfig(pairs=(PAIR,))                                     # 미국 달력
+    days, _ = market()
+    late = after_close(days[319] + timedelta(days=7))
+    res = daily.check(conn, us, source_upto(320), late)
+    assert res.ok and res.incomplete
+    assert "종가가 아직 들어오지 않았어요" in "\n".join(daily.sentences(res, us))
+
+
+def test_a_day_without_the_fear_index_is_judged_again_later(conn):
+    """공포 지수가 늦게 들어온 날을 '신호 없음'으로 굳혀 버리면 그날의 신호를 영영 놓친다."""
+    days, _ = market()
+    daily.check(conn, CFG, source_upto(317), after_close(days[316]))
+    src = source_upto(318)                                             # 318번째 날이 신호의 날
+    src.data["^VIX"] = (days[:317], src.data["^VIX"][1][:317])    # 그날의 공포 지수가 아직 없다
+    res = daily.check(conn, CFG, src, after_close(days[317]))
+    r = res.pairs[0]
+    assert res.incomplete and r.panic_days == [] and r.panic.vix is None
+    recorded = lambda: [row[0] for row in conn.execute(               # noqa: E731
+        "SELECT day FROM slow_signals WHERE rule = ? ORDER BY day", (daily.PANIC,))]
+    assert days[317].isoformat() not in recorded()                     # 적지 않고 남겨 둔다
+    # 하루 뒤에 점검해도 그날 것부터 다시 계산해서 신호를 찾는다
+    r = daily.check(conn, CFG, source_upto(319), after_close(days[318])).pairs[0]
+    assert r.panic_days[0] == days[317] and days[317].isoformat() in recorded()
+    new = ledger.plan(conn, CFG, r, commitment(trend=0.0, panic=0.10))
+    assert [(t.action, t.signal_day) for t in new] == [("buy", r.panic_days[-1])]
+
+
+def test_a_skipped_task_is_not_made_again_until_the_rule_changes(conn):
+    days, _ = market()
+    c = commitment()
+    buy = ledger.plan(conn, CFG, checked(conn, 312), c)[0]
+    ledger.mark(conn, buy.id, "skipped", days[312])
+    assert ledger.plan(conn, CFG, checked(conn, 313), c) == []         # 날마다 다시 묻지 않는다
+    assert ledger.plan(conn, CFG, checked(conn, 314), c) == []
+    assert [t.id for t in ledger.declined(conn)] == [buy.id]
+    # 마음이 바뀌면 되돌릴 수 있다 (늦은 일로 표시된다)
+    back = ledger.reopen(conn, CFG, buy.id)
+    assert back.status == "pending" and back.late and ledger.declined(conn) == []
+    with pytest.raises(ValueError):
+        ledger.reopen(conn, CFG, buy.id)                               # 이미 열려 있다
+    ledger.mark(conn, buy.id, "skipped", days[313])
+    # 규칙이 한 번 현금으로 갔다가 돌아오면 새 신호다: 다시 만든다
+    conn.execute("UPDATE slow_signals SET state = 'cash' WHERE rule = 'trend' AND day = ?",
+                 (days[313].isoformat(),))
+    again = ledger.plan(conn, CFG, checked(conn, 315), c)
+    assert [(t.action, t.status) for t in again] == [("buy", "pending")] and again[0].id != buy.id
+    with pytest.raises(ValueError) as err:
+        ledger.reopen(conn, CFG, buy.id)                               # 그 뒤에 다른 일이 생겼다
+    assert "다른 일" in str(err.value)
+    # 규칙이 현금으로 바뀐 뒤에는 사라는 일을 되돌릴 수 없다
+    ledger.mark(conn, again[0].id, "skipped", days[315])
+    ledger.plan(conn, CFG, checked(conn, 320), c)
+    with pytest.raises(ValueError) as err:
+        ledger.reopen(conn, CFG, again[0].id)
+    assert "현금으로 있기" in str(err.value)
+
+
+def test_panic_sell_is_counted_from_the_market_day_of_the_buy(conn):
+    """미국장은 한국 날짜로 다음 날 아침에 끝난다. 그때 '했어요'를 눌러도 하루 늦지 않는다."""
+    days, closes = market()
+    c = commitment(trend=0.0, panic=0.10)
+    buy = ledger.plan(conn, CFG, checked(conn, 318), c)[0]
+    assert buy.due_day == days[318]
+    ledger.mark(conn, buy.id, "done", days[318] + timedelta(days=1))   # 다음 날 아침에 적었다
+    more = weekdays(days[0], 324)
+    full = FakeSource({
+        "QQQ": (more[:323], (closes + [closes[-1]] * 4)[:323]),
+        "QLD": (more[:323], (closes + [1.0] * 4)[:323]),
+        "^VIX": (more[:323], [15.0] * 323), "^IRX": (more[:323], [4.0] * 323)})
+    r = daily.check(conn, CFG, full, after_close(more[322])).pairs[0]
+    assert r.day == more[322]                                          # 산 날(318) 뒤 4거래일
+    sell = ledger.plan(conn, CFG, r, c)
+    assert [(t.action, t.late, t.due_day) for t in sell] == [("sell", False, more[323])]
+    # 팔지 않겠다고 적으면 날마다 다시 묻지 않는다. 들고 있는 것으로 남는다
+    ledger.mark(conn, sell[0].id, "skipped", more[323])
+    assert ledger.plan(conn, CFG, r, c) == []
+    assert ledger.holding(conn, PAIR.name, "panic") is not None
+
+
+def test_setting_a_pocket_to_zero_still_asks_to_sell_what_is_held(conn):
+    days, _ = market()
+    buy = ledger.plan(conn, CFG, checked(conn, 312), commitment())[0]
+    ledger.mark(conn, buy.id, "done", days[312])
+    zero = commitment(trend=0.0)
+    sell = ledger.plan(conn, CFG, checked(conn, 313), zero)            # 규칙은 여전히 들고 있기
+    assert [(t.action, t.symbol) for t in sell] == [("sell", "QLD")]
+    assert "크기를 0으로" in sell[0].reason
+    ledger.mark(conn, sell[0].id, "skipped", days[313])
+    assert ledger.plan(conn, CFG, checked(conn, 314), zero) == []      # 다시 묻지 않는다
+    # 사기 전에 0으로 줄이면 사라는 일을 거둔다
+    ledger.mark(conn, ledger.reopen(conn, CFG, sell[0].id).id, "done", days[314])
+    again = ledger.plan(conn, CFG, checked(conn, 315), commitment())[0]
+    assert again.action == "buy"
+    assert ledger.plan(conn, CFG, checked(conn, 316), zero) == []
+    row = next(t for t in ledger.tasks(conn) if t.id == again.id)
+    assert row.status == "superseded" and "0으로" in row.note
+
+
+def test_my_track_keeps_a_position_bought_before_the_size_was_changed(conn):
+    days, _closes, hold = stored_market(conn)
+    promise(conn, days[290])
+    buy = ledger._add(conn, PAIR.name, "trend", "buy", "QLD", 2_500_000, days[290], days[291],
+                      "처음")
+    ledger.mark(conn, buy.id, "done", days[291])
+    second = promise(conn, days[310], trend=0.10)                 # 들고 있는 채로 크기를 줄였다
+    load = lambda s: prices.load(conn, s)                               # noqa: E731
+    mine = track.my_track(conn, CFG, PAIR, second, load("QQQ"), load("QLD"), load("QQQ"))
+    assert mine[0].value == 10_000_000
+    held = 1_000_000 * (1 - CFG.switch_cost) * hold[311] / hold[310]
+    assert mine[1].value == pytest.approx(9_000_000 + held)            # 새 구간에서도 들고 있다
+
+
+def test_only_the_first_pair_is_used(tmp_path, monkeypatch):
+    raw = __import__("yaml").safe_load((REPO / "config" / "slow.yaml").read_text("utf-8"))
+    raw["pairs"].append({"name": "S&P500", "signal": "SPY", "hold": "SSO", "leverage": 2})
+    cfg = SlowConfig.from_dict(raw)
+    assert [p.name for p in cfg.pairs] == ["나스닥100"] and cfg.extra_pairs == ("S&P500",)
+    res = daily.CheckResult(ok=True)
+    assert "첫 번째만 점검해요 (S&P500" in "\n".join(daily.sentences(res, cfg))
+    # 짝이 하나도 없으면 명령이 문장으로 알려 주고 끝난다
+    from puddle_trader.cli import app as cli_app
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "slow.yaml").write_text("pairs: []\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", Path("config"))
+    for args in (["slow", "size"], ["slow", "check"]):
+        out = CliRunner().invoke(cli_app, args)
+        assert out.exit_code == 1 and "pairs" in out.output
+
+
+def test_a_task_left_undone_is_reminded_once_and_then_only_shown(conn, monkeypatch):
+    days, _ = market()
+    monkeypatch.setattr(sizing, "current", lambda conn, today: commitment())
+
+    def run(k: int) -> runner.Outcome:
+        return runner.run(conn, CFG, source_upto(k), after_close(days[k - 1]), days[k - 1])
+
+    first = run(312)
+    assert [t for t, _ in first.notices] == ["[연습 · 할 일 있음] QLD 를 약 250만원어치 사세요"]
+    task = first.new_tasks[0]
+    assert task.due_day == days[312]
+    second = run(313)                                                  # 해야 하는 날이 지났다
+    assert [t for t, _ in second.notices] == ["[연습 · 밀린 할 일] QLD 를 약 250만원어치 사세요"]
+    assert "다시 알리지 않고" in second.notices[0][1] and second.waiting[0].id == task.id
+    assert run(314).notices == []                                      # 그 뒤로는 화면에만
+    runner.mark_set(conn, "mode", "real")
+    assert runner.remind_notice(task, practice=False)[0].startswith("[밀린 할 일]")

@@ -35,6 +35,8 @@ class SlowConfig:
     trend_published: date | None = None
     source: str = "yahoo"
     check_time: time | None = time(7, 30)   # 화면이 켜져 있으면 이 시각(한국 시간) 뒤에 스스로 점검
+    calendar: str = "us"                    # 거래일 달력 (us 가 아니면 평일만 따진다)
+    extra_pairs: tuple[str, ...] = ()       # 설정에 적혔지만 쓰지 않는 짝의 이름 (하나만 쓴다)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> SlowConfig:
@@ -47,8 +49,10 @@ class SlowConfig:
                  leverage=int(x.get("leverage", 1)), panic_hold=str(x.get("panic_hold") or ""))
             for x in raw.get("pairs") or [])
         published = hist.get("trend_published")
+        # 크기(약속)가 하나라서 짝도 하나만 쓴다. 둘을 쓰면 같은 금액을 두 번 사라고 하게 된다.
         return cls(
-            pairs=pairs,
+            pairs=pairs[:1],
+            extra_pairs=tuple(p.name for p in pairs[1:]),
             fear_index=str(raw.get("fear_index", "^VIX")),
             rate_index=str(raw.get("rate_index", "^IRX")),
             trend=TrendParams(sma_days=int(t.get("sma_days", 200))),
@@ -64,6 +68,7 @@ class SlowConfig:
             source=str(raw.get("source", "yahoo")),
             check_time=(time.fromisoformat(str(raw["check_time"]))
                         if raw.get("check_time") else None),
+            calendar=str(raw.get("calendar", "us")),
         )
 
     @classmethod
@@ -82,6 +87,10 @@ class SlowConfig:
                 out.append(s)
         return out
 
-    def rules_hash(self) -> str:
-        """규칙 숫자의 지문. 규칙이 바뀌면 그 전의 신호 기록과 섞이지 않게 한다."""
-        return fingerprint(self.trend, self.panic)
+    def rules_hash(self, pair: Pair) -> str:
+        """규칙 숫자와 판단에 쓰는 종목의 지문.
+
+        규칙이 바뀌거나, 같은 이름의 짝에서 판단용 종목·공포 지수를 바꾸면 그 전의 신호
+        기록과 섞이지 않게 한다.
+        """
+        return fingerprint(self.trend, self.panic, pair.signal, self.fear_index)

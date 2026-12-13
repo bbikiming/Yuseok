@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from typing import Any
 
 from . import ledger, prices, rules
@@ -108,21 +108,7 @@ def _combine(cfg: SlowConfig, c: Commitment, days: tuple[date, ...], s: int,
     return [Point(d[i], rest + trend[i] + panic[i]) for i in range(len(d))]
 
 
-def trade_index(task: ledger.Task, days: tuple[date, ...]) -> int | None:
-    """'했어요'로 적은 일이 어느 거래일의 종가에 이뤄진 것으로 볼지.
-
-    제때 했으면(해야 하는 날 또는 그 다음 날에 적음) 해야 하는 날의 종가. 더 늦게 적었으면
-    적은 날의 전 거래일 종가 (미국장은 한국 날짜로 다음 날 아침에 끝난다). 그날의 가격이
-    아직 없으면 None (가격이 들어오면 반영된다).
-    """
-    if task.done_day is None:
-        return None
-    if task.done_day <= task.due_day + timedelta(days=1):
-        target = next((i for i, d in enumerate(days) if d >= task.due_day), None)
-    else:
-        before = [i for i, d in enumerate(days) if d < task.done_day]
-        target = before[-1] if before else None
-    return target
+trade_index = ledger.trade_index
 
 
 def my_track(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair, c: Commitment,
@@ -140,10 +126,10 @@ def my_track(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair, c: Commitmen
         since: int | None = None
         for t in (x for x in done if x.sleeve == sleeve):
             at = trade_index(t, days)
-            if at is None or at < s:
+            if at is None:
                 continue
             if t.action == ledger.BUY and since is None:
-                since = at
+                since = max(at, s)       # 크기를 바꾸기 전에 산 것은 새 구간의 첫날부터 든 것
             elif t.action == ledger.SELL and since is not None:
                 for i in range(since + 1, at + 1):
                     flags[i] = True
