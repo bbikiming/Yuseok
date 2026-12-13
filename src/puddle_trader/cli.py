@@ -17,8 +17,10 @@ from .db import init_db
 app = typer.Typer(help="Puddle Trader CLI — 토스증권 웅덩이 단타 보조 시스템")
 favorites_app = typer.Typer(help="관심종목 관리")
 auth_app = typer.Typer(help="인증")
+slow_app = typer.Typer(help="하루 한 번 점검 ('천천히'). 알려 주기만 하고 주문은 넣지 않는다")
 app.add_typer(favorites_app, name="favorites")
 app.add_typer(auth_app, name="auth")
+app.add_typer(slow_app, name="slow")
 
 
 
@@ -759,3 +761,118 @@ def model_rollback(to: str = typer.Option(..., "--to")) -> None:
 
 if __name__ == "__main__":
     app()
+
+
+# ---- 하루 한 번 점검 ("천천히", docs/SLOW_MODE.md) -------------------------------
+@slow_app.command("check")
+def slow_check() -> None:
+    """오늘의 점검: 일별 가격을 받아 두 가지 규칙의 상태를 계산하고, 바뀐 것을 알려 준다.
+
+    주문은 넣지 않는다. 가격을 받지 못하면 판단하지 않는다.
+    """
+    from datetime import datetime, timezone
+
+    from .slow import daily, prices
+    from .slow.settings import SlowConfig
+
+    cfg = SlowConfig.load()
+    if not cfg.pairs:
+        typer.echo("config/slow.yaml 에 점검할 종목 짝(pairs)이 없어요.")
+        raise typer.Exit(1)
+    conn = _open_db()
+    try:
+        result = daily.check(conn, cfg, prices.default_source(cfg.source),
+                             datetime.now(timezone.utc))
+    finally:
+        conn.close()
+    for line in daily.sentences(result, cfg):
+        typer.echo(line)
+    if not result.ok:
+        raise typer.Exit(1)
+
+
+@slow_app.command("history")
+def slow_history(
+    refresh: bool = typer.Option(False, "--refresh", help="가격을 새로 받은 뒤 계산한다"),
+) -> None:
+    """지난 성적표: 같은 규칙을 지난 가격에 돌리면 어땠는지. 가장 나빴던 것부터 보여 준다.
+
+    지나간 가격으로 계산한 값이고, 앞으로의 결과를 약속하지 않는다.
+    """
+    from datetime import datetime, timezone
+
+    from .slow import history, prices
+    from .slow.settings import SlowConfig
+
+    cfg = SlowConfig.load()
+    conn = _open_db()
+    try:
+        have = conn.execute("SELECT COUNT(*) FROM slow_prices").fetchone()[0]
+        if refresh or not have:
+            failed = prices.refresh(conn, prices.default_source(cfg.source), cfg.symbols(),
+                                    datetime.now(timezone.utc))
+            for symbol, why in failed.items():
+                typer.echo(f"  받지 못함: {symbol} ({why})")
+        for pair in cfg.pairs:
+            signal, hold = prices.load(conn, pair.signal), prices.load(conn, pair.hold)
+            rate = prices.load(conn, cfg.rate_index)
+            fear = prices.load(conn, cfg.fear_index)
+            if not len(signal) or not len(hold):
+                typer.echo(f"{pair.name}: 가격이 없어요. `tradebot slow history --refresh`")
+                continue
+            for line in _slow_report(
+                    cfg, pair,
+                    history.trend_history(pair, signal, hold, cfg, rate if len(rate) else None),
+                    history.panic_history(pair, signal, prices.load(conn, pair.panic_symbol),
+                                          fear, cfg)):
+                typer.echo(line)
+    finally:
+        conn.close()
+
+
+def _slow_report(cfg, pair, trend: dict, panic: dict) -> list[str]:
+    pct = lambda x: f"{x * 100:+.1f}%"  # noqa: E731
+    lines = [f"[{pair.name}] 판단 {pair.signal} · 보유 {pair.hold} ({pair.leverage}배)", ""]
+    lines.append(f"추세 규칙: {pair.signal} 종가가 {cfg.trend.sma_days}일 평균 위면 {pair.hold} 를 "
+                 "들고, 아래면 현금")
+    if not trend["periods"]:
+        lines.append("  기록이 모자라 계산하지 못했어요.")
+    if trend.get("synthetic"):
+        lines.append(f"  {pair.hold} 의 실제 가격은 {trend['real_from']} 부터예요. 그 전은 "
+                     "(지수 수익률 × 배수 − 이자 − 보수)로 만든 계산값입니다.")
+    for p in trend["periods"]:
+        rule, hold, index = p["rule"], p["hold_always"], p["index"]
+        lines.append(f"  [{p['label']}] {rule.start} ~ {rule.end}")
+        lines.append(f"    가장 깊은 하락 {rule.max_drawdown * 100:.0f}% · 가장 나빴던 해 "
+                     f"{rule.worst_year}년 {pct(rule.worst_year_return)}")
+        lines.append(f"    규칙대로: 연 {pct(rule.cagr)} · 갈아탄 횟수 한 해 "
+                     f"{p['switches_per_year']:.1f}번 · 들고 있던 날 {p['time_in_market']:.0%}")
+        lines.append(f"    {pair.hold} 를 계속 들었다면: 연 {pct(hold.cagr)}, 가장 깊은 하락 "
+                     f"{hold.max_drawdown * 100:.0f}%")
+        lines.append(f"    {pair.signal} 를 계속 들었다면: 연 {pct(index.cagr)}, 가장 깊은 하락 "
+                     f"{index.max_drawdown * 100:.0f}%")
+    if trend["changes"]:
+        day, state = trend["changes"][-1]
+        text = "들고 있기" if state == "hold" else "현금으로 있기"
+        lines.append(f"  가장 최근에 바뀐 날: {day} → {text}")
+    lines.append("")
+    lines.append(f"공포 주간 규칙: {cfg.panic.lookback_days}거래일 수익률이 지난 1년 중 하위 "
+                 f"{cfg.panic.percentile:.0%} 이고 공포 지수 {cfg.panic.vix_min:.0f} 이상이면, "
+                 f"다음 날 {panic['symbol']} 를 사서 {cfg.panic.hold_days}거래일 뒤에 판다")
+    if not panic["n"]:
+        lines.append("  지난 기록에 신호가 없었어요.")
+    else:
+        worst = min(panic["events"], key=lambda e: e["return"])
+        lines.append(f"  {panic['start']} ~ {panic['end']} · {panic['n']}번 "
+                     f"(한 해 {panic['per_year']:.1f}번)")
+        lines.append(f"    가장 나빴던 한 번 {pct(panic['worst'])} ({worst['signal_day']})")
+        lines.append(f"    평균 {pct(panic['mean'])} · 이익으로 끝난 비율 "
+                     f"{panic['win_rate']:.0%} · 아무 날에나 샀을 때 평균 "
+                     f"{pct(panic['anyday_mean'])}")
+        last = panic["events"][-1]
+        lines.append(f"    가장 최근: {last['signal_day']} 신호 → {pct(last['return'])}")
+    lines += ["", "지나간 가격으로 계산한 값입니다. 앞으로의 결과를 약속하지 않습니다.",
+              "비용은 갈아탈 때마다 한쪽 "
+              f"{cfg.switch_cost * 100:.2f}% 로 넣었고, 세금과 환율은 넣지 않았습니다.", ""]
+    return lines
+

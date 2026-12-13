@@ -63,6 +63,10 @@ tradebot latency --candle-lag          # 실제 토스 API 응답 시간·한도
 
 # 실시간 가상매매 (실주문 없음). 종료 시 단계별 지연 통계를 출력한다.
 tradebot watch --mode paper
+
+# 하루 한 번 점검 ("천천히", docs/SLOW_MODE.md). 알려 주기만 하고 주문은 넣지 않는다
+tradebot slow check                    # 일별 종가로 두 규칙의 상태를 계산하고 바뀐 것을 알린다
+tradebot slow history                  # 같은 규칙을 지난 가격에 돌린 성적표 (가장 깊은 하락부터)
 ```
 
 지연 측정 방법과 결과는 [docs/LATENCY.md](docs/LATENCY.md),
