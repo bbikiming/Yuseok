@@ -1,0 +1,40 @@
+# 하루 한 번 점검하는 방식 ("천천히"). 설계: docs/SLOW_MODE.md
+# 이 프로그램은 알려 주기만 한다. 주문은 사람이 직접 넣는다.
+
+# 판단은 1배 지수 ETF 로, 보유는 배수 ETF 로 한다.
+pairs:
+  - name: "나스닥100"
+    signal: "QQQ"        # 판단용 (종가와 200일 평균을 보는 종목)
+    hold: "QLD"          # 추세 신호가 '들고 있기'일 때 드는 종목 (2배)
+    leverage: 2
+    panic_hold: "QQQ"    # 공포 주간 신호 때 사는 종목 (기본은 1배)
+
+fear_index: "^VIX"       # 공포 지수
+rate_index: "^IRX"       # 단기 금리. 배수 ETF 가 생기기 전의 지난 기록을 계산으로 만들 때만 쓴다
+
+# 시험한 값 그대로다 (docs/STRATEGY_REVIEW.md). 바꾸면 시험한 적 없는 규칙이 된다.
+rules:
+  trend:
+    sma_days: 200
+  panic_week:
+    lookback_days: 5
+    history_days: 252
+    percentile: 0.02
+    vix_min: 30
+    hold_days: 5
+
+# 지난 기록을 계산할 때의 가정
+history:
+  switch_cost: 0.0015    # 갈아탈 때 한쪽 비용 (수수료 0.1% 가정 + 한 칸 불리 + 여유)
+  expense: 0.0095        # 배수 ETF 의 연 보수 (계산으로 만드는 기간에만)
+  trend_published: "2016-03-03"   # 추세 규칙이 공개된 날. 그 뒤의 기간을 따로 보여 준다
+
+# 화면(`tradebot ui`)이 켜져 있으면 이 시각(한국 시간)이 지난 뒤 하루에 한 번 스스로 점검한다.
+# 미국장은 한국 시간 아침 6시(서머타임 5시)에 끝난다. 비우면 스스로 점검하지 않는다.
+check_time: "07:30"
+
+# 거래일 달력. "다음 거래일"을 적을 때 미국 시장의 정해진 휴장일을 건너뛴다.
+# 갑자기 쉬는 날은 알 수 없다. 미국 시장이 아닌 종목을 쓰면 "weekdays" (평일만 따진다).
+calendar: "us"
+
+source: "yahoo"          # 일별 가격을 받는 곳. 지금은 야후 파이낸스만 (공식 제공 API 가 아니다)
