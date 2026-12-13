@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 from puddle_trader import config as config_mod
 from puddle_trader.db import init_db
 from puddle_trader.db.database import connect
-from puddle_trader.slow import daily, history, prices, rules
+from puddle_trader.slow import daily, history, ledger, prices, rules, sizing
 from puddle_trader.slow.settings import Pair, SlowConfig
 
 REPO = Path(__file__).resolve().parents[1]
@@ -383,3 +383,228 @@ def test_this_package_never_touches_order_endpoints():
         code = path.read_text(encoding="utf-8")
         code = re.sub(r'""".*?"""', "", code, flags=re.S)               # 설명 글은 빼고 본다
         assert not re.search(r"/orders|place_order|TossClient|api\.endpoints", code), path.name
+
+
+# ---- 크기 정하기 ----------------------------------------------------------------
+WORST = sizing.Worst(trend_drawdown=0.75, panic_trade=0.16, since=date(2000, 1, 3),
+                     synthetic=True)
+TODAY = date(2026, 12, 14)          # 월요일
+
+
+def test_weight_is_worked_back_from_the_loss_one_can_bear():
+    assert sizing.max_trend_weight(10_000_000, 2_000_000, 0.0, WORST) == 0.26   # 20% ÷ 75%, 내림
+    assert sizing.max_trend_weight(10_000_000, 2_000_000, 0.10, WORST) == 0.24  # 공포 주간 몫을 뺌
+    assert sizing.max_trend_weight(10_000_000, 9_000_000, 0.0, WORST) == 1.0    # 100%를 넘지 않는다
+    assert sizing.worst_loss(10_000_000, 0.26, 0.10, WORST) == pytest.approx(2_110_000)
+
+
+def test_commitment_rejects_sizes_beyond_the_bearable_loss(conn):
+    c = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                      pledge="  200만원까지는 규칙대로 간다  ")
+    assert (c.trend_weight, c.panic_weight, c.effective_from) == (0.26, 0.0, TODAY)
+    assert c.trend_amount == 2_600_000 and c.pledge == "200만원까지는 규칙대로 간다"
+    assert sizing.current(conn, TODAY) == c
+    with pytest.raises(sizing.SizingError) as err:                    # 견딜 손실을 넘는 크기
+        sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                      trend_weight=0.5)
+    assert "26%까지" in str(err.value)
+    for bad in ({"total": 0, "max_loss": 1}, {"total": 100, "max_loss": 200},
+                {"total": 100, "max_loss": 50, "trend_weight": 0.9, "panic_weight": 0.2}):
+        with pytest.raises(sizing.SizingError):
+            sizing.commit(conn, WORST, TODAY, **bad)
+    assert sizing.current(conn, TODAY) == c                           # 거절된 것은 남지 않는다
+
+
+def test_growing_the_size_waits_for_the_next_trading_day(conn):
+    first = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                          trend_weight=0.20)
+    grown = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                          trend_weight=0.26)
+    assert grown.effective_from == date(2026, 12, 15)
+    assert sizing.current(conn, TODAY) == first and sizing.waiting(conn, TODAY) == grown
+    assert sizing.current(conn, date(2026, 12, 15)) == grown
+    # 기다리는 변경보다는 작지만 지금보다는 큰 값도 기다린다 (지금 적용 중인 것과 비교한다)
+    mid = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                        trend_weight=0.23)
+    assert mid.effective_from == date(2026, 12, 15) and sizing.waiting(conn, TODAY) == mid
+    # 줄이는 변경은 바로 적용되고, 기다리던 변경은 사라진다
+    small = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                          trend_weight=0.10)
+    assert small.effective_from == TODAY and sizing.waiting(conn, TODAY) is None
+    assert sizing.current(conn, TODAY) == small
+    # 금요일에 늘리면 월요일부터
+    fri = sizing.commit(conn, WORST, date(2026, 12, 18), total=20_000_000, max_loss=2_000_000,
+                        trend_weight=0.05)
+    assert fri.effective_from == date(2026, 12, 21)
+
+
+def test_worst_case_comes_from_the_longest_stored_history(conn):
+    days, closes = market(700, date(2022, 1, 3))
+    hold = [100.0]
+    for i in range(1, 700):
+        hold.append(hold[-1] * (1 + 2 * (closes[i] / closes[i - 1] - 1)))
+    with pytest.raises(sizing.SizingError):
+        sizing.worst_case(conn, CFG, PAIR)                             # 가격이 없으면 말해 준다
+    for symbol, values in (("QQQ", closes), ("QLD", hold), ("^VIX", [15.0] * 700)):
+        rows = [prices.DayPrice(d, v, v) for d, v in zip(days, values, strict=True)]
+        prices.store(conn, symbol, rows, "fake")
+    worst = sizing.worst_case(conn, CFG, PAIR)
+    out = history.trend_history(PAIR, prices.load(conn, "QQQ"), prices.load(conn, "QLD"), CFG)
+    assert worst.trend_drawdown == pytest.approx(-out["periods"][0]["rule"].max_drawdown)
+    assert worst.trend_drawdown > 0 and worst.panic_trade == 0.0 and worst.synthetic is False
+
+
+# ---- 할 일 ---------------------------------------------------------------------
+def commitment(trend: float = 0.25, panic: float = 0.0) -> sizing.Commitment:
+    return sizing.Commitment(1, TODAY, 10_000_000, 2_000_000, trend, panic, "")
+
+
+def checked(conn, k: int) -> daily.PairResult:
+    days, _ = market()
+    return daily.check(conn, CFG, source_upto(k), after_close(days[k - 1])).pairs[0]
+
+
+def test_no_tasks_until_a_size_is_set(conn):
+    assert ledger.plan(conn, CFG, checked(conn, 312), None) == []
+    assert ledger.tasks(conn) == []
+
+
+def test_trend_tasks_follow_the_rule_state_and_what_was_done(conn):
+    days, _ = market()
+    c = commitment()
+    first = ledger.plan(conn, CFG, checked(conn, 312), c)              # 처음: 규칙은 들고 있기
+    assert len(first) == 1
+    buy = first[0]
+    assert (buy.sleeve, buy.action, buy.symbol, buy.amount) == ("trend", "buy", "QLD", 2_500_000)
+    assert buy.due_day == config_mod.next_weekday(days[311]) and not buy.late
+    assert "아직 사지 않았어요" in buy.reason
+    title, body = ledger.notice(buy)
+    assert title == "[할 일 있음] QLD 를 약 250만원어치 사세요"
+    assert "직접 넣어 주세요" in body and "주문을 넣지 않습니다" in body
+    # 아직 하지 않았다: 다음 점검에서 같은 일을 또 만들지 않는다
+    assert ledger.plan(conn, CFG, checked(conn, 313), c) == []
+    assert ledger.holding(conn, PAIR.name, "trend") is None
+    done = ledger.mark(conn, buy.id, "done", days[312], price=101.5, qty=17)
+    assert done.status == "done" and done.price == 101.5
+    assert ledger.holding(conn, PAIR.name, "trend").id == buy.id
+    assert ledger.plan(conn, CFG, checked(conn, 314), c) == []         # 들고 있고 규칙도 들고 있기
+    # 규칙이 현금으로 바뀌면 파는 일이 생긴다
+    sell = ledger.plan(conn, CFG, checked(conn, 320), c)
+    assert [(t.action, t.symbol, t.amount) for t in sell] == [("sell", "QLD", None)]
+    assert ledger.notice(sell[0])[0] == "[할 일 있음] QLD 를 모두 파세요"
+    with pytest.raises(ValueError):
+        ledger.mark(conn, buy.id, "done", days[319])                   # 끝난 일은 다시 못 적는다
+    ledger.mark(conn, sell[0].id, "done", days[319])
+    assert ledger.holding(conn, PAIR.name, "trend") is None
+
+
+def test_a_task_not_done_is_withdrawn_when_the_rule_flips_back(conn):
+    c = commitment()
+    buy = ledger.plan(conn, CFG, checked(conn, 312), c)[0]             # 사라는 일이 대기 중
+    assert ledger.plan(conn, CFG, checked(conn, 320), c) == []         # 사기 전에 규칙이 현금으로
+    row = next(t for t in ledger.tasks(conn) if t.id == buy.id)
+    assert row.status == "superseded" and "다시 바뀌었어요" in row.note
+    assert ledger.tasks(conn, "pending") == []                    # 들고 있지 않으니 팔 일도 없다
+
+
+def test_skipping_is_recorded_and_does_not_count_as_holding(conn):
+    days, _ = market()
+    c = commitment()
+    buy = ledger.plan(conn, CFG, checked(conn, 312), c)[0]
+    skipped = ledger.mark(conn, buy.id, "skipped", days[312])
+    assert skipped.status == "skipped" and skipped.done_day is None
+    assert ledger.holding(conn, PAIR.name, "trend") is None
+    with pytest.raises(ValueError):
+        ledger.mark(conn, 999, "done", days[312])
+    with pytest.raises(ValueError):
+        ledger.mark(conn, buy.id, "pending", days[312])
+
+
+def test_panic_week_buys_once_and_asks_to_sell_after_five_trading_days(conn):
+    days, _ = market()
+    c = commitment(trend=0.0, panic=0.10)
+    assert ledger.plan(conn, CFG, checked(conn, 317), c) == []         # 아직 신호 전
+    new = ledger.plan(conn, CFG, checked(conn, 318), c)                # 318번째 날 종가에 신호
+    assert len(new) == 1
+    buy = new[0]
+    assert (buy.sleeve, buy.action, buy.symbol, buy.amount) == ("panic", "buy", "QQQ", 1_000_000)
+    assert buy.signal_day == days[317] and "5거래일 뒤에 팝니다" in buy.reason
+    assert ledger.plan(conn, CFG, checked(conn, 319), c) == []    # 대기 중이면 또 만들지 않는다
+    ledger.mark(conn, buy.id, "done", days[318])
+    assert ledger.plan(conn, CFG, checked(conn, 320), c) == []         # 산 지 2거래일
+    # 가격이 더 쌓여 산 날 뒤로 4거래일이 지나면, 다음 거래일에 팔라는 일이 생긴다
+    more_days = weekdays(days[0], 324)
+    _, closes = market()
+    full = FakeSource({
+        "QQQ": (more_days, closes + [closes[-1]] * 4), "QLD": (more_days, closes + [1.0] * 4),
+        "^VIX": (more_days, [15.0] * 324), "^IRX": (more_days, [4.0] * 324)})
+    r = daily.check(conn, CFG, full, after_close(more_days[321])).pairs[0]
+    assert r.day == more_days[323]
+    sell = ledger.plan(conn, CFG, r, c)
+    assert [(t.action, t.symbol) for t in sell] == [("sell", "QQQ")] and sell[0].late
+
+
+def test_a_panic_buy_left_too_long_is_dropped(conn):
+    days, _ = market()
+    c = commitment(trend=0.0, panic=0.10)
+    buy = ledger.plan(conn, CFG, checked(conn, 318), c)[0]
+    more_days = weekdays(days[0], 324)
+    _, closes = market()
+    full = FakeSource({
+        "QQQ": (more_days, closes + [closes[-1]] * 4), "QLD": (more_days, closes + [1.0] * 4),
+        "^VIX": (more_days, [15.0] * 324), "^IRX": (more_days, [4.0] * 324)})
+    r = daily.check(conn, CFG, full, after_close(more_days[323])).pairs[0]
+    assert ledger.plan(conn, CFG, r, c) == []
+    assert next(t for t in ledger.tasks(conn) if t.id == buy.id).status == "expired"
+
+
+def test_size_and_task_commands(tmp_path, monkeypatch):
+    from puddle_trader import cli, notify
+
+    (tmp_path / "config").mkdir()
+    for name in ("app.yaml", "slow.yaml"):
+        (tmp_path / "config" / name).write_text((REPO / "config" / name).read_text("utf-8"),
+                                                encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_mod, "CONFIG_DIR", Path("config"))
+    for key in ("TRADEBOT_NOTIFY", "TRADEBOT_NTFY_TOPIC"):
+        monkeypatch.delenv(key, raising=False)
+    days, closes = market(700, date(2022, 1, 3))
+    closes = closes[:-8] + [closes[-9] * (1 + 0.001 * i) for i in range(8)]   # 끝까지 오르는 장
+    data = dict.fromkeys(("QQQ", "QLD"), (days, closes))
+    data["^VIX"] = (days, [15.0] * 700)
+    data["^IRX"] = (days, [4.0] * 700)
+    monkeypatch.setattr(prices, "default_source", lambda name="yahoo": FakeSource(data))
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda cfg, title, body, link=None: sent.append(title))
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ["slow", "size"]).exit_code == 1     # 가격이 없으면 먼저 점검
+    out = runner.invoke(cli.app, ["slow", "check"])
+    assert out.exit_code == 0 and "크기를 아직 정하지 않아서" in out.output
+    out = runner.invoke(cli.app, ["slow", "size"])
+    assert out.exit_code == 0 and "가장 깊은 하락" in out.output
+    assert "아직 정하지 않았어요" in out.output
+    out = runner.invoke(cli.app, ["slow", "size", "--total", "10000000", "--max-loss", "100",
+                                  "--trend-weight", "0.9"])
+    assert out.exit_code == 1 and "받지 않았어요" in out.output
+    out = runner.invoke(cli.app, ["slow", "size", "--total", "10000000", "--max-loss", "500000",
+                                  "--trend-weight", "0.05", "--pledge", "끝까지 간다"])
+    assert out.exit_code == 0 and "오늘부터 적용돼요" in out.output and "끝까지 간다" in out.output
+    out = runner.invoke(cli.app, ["slow", "check"])
+    assert "[할 일 있음] QLD 를 약 50만원어치 사세요" in out.output
+    assert sent == []                                                  # 알림은 꺼져 있다
+    monkeypatch.setenv("TRADEBOT_NOTIFY", "ntfy")
+    monkeypatch.setenv("TRADEBOT_NTFY_TOPIC", "puddle-test")
+    out = runner.invoke(cli.app, ["slow", "check"])
+    assert "밀린 할 일: 1번" in out.output and sent == []          # 같은 일을 다시 알리지 않는다
+    out = runner.invoke(cli.app, ["slow", "tasks"])
+    assert "1번 [대기]" in out.output
+    out = runner.invoke(cli.app, ["slow", "done", "1", "--price", "101.2", "--qty", "3"])
+    assert out.exit_code == 0 and "한 것으로 적었어요" in out.output
+    assert runner.invoke(cli.app, ["slow", "done", "1"]).exit_code == 1
+    assert "1번 [했음]" in runner.invoke(cli.app, ["slow", "tasks"]).output
+    # 알림을 켜 둔 상태에서 새 할 일이 생기면 한 번 알린다
+    data["QQQ"] = (days, [*closes[:-1], closes[-1] * 0.5])           # 크게 빠져 현금으로 바뀜
+    out = runner.invoke(cli.app, ["slow", "check"])
+    assert "[할 일 있음] QLD 를 모두 파세요" in out.output
+    assert sent == ["[할 일 있음] QLD 를 모두 파세요"]

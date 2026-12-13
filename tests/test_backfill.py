@@ -125,7 +125,7 @@ def test_init_db_is_idempotent(tmp_path):
     conn = connect(path)
     cols = {r[1] for r in conn.execute("pragma table_info(symbols)")}
     assert "security_type" in cols
-    assert conn.execute("select count(*) from schema_migrations").fetchone()[0] == 7
+    assert conn.execute("select count(*) from schema_migrations").fetchone()[0] == 8
 
 
 def test_client_lowers_its_own_request_rate_after_a_429(tmp_path):

@@ -67,6 +67,8 @@ tradebot watch --mode paper
 # 하루 한 번 점검 ("천천히", docs/SLOW_MODE.md). 알려 주기만 하고 주문은 넣지 않는다
 tradebot slow check                    # 일별 종가로 두 규칙의 상태를 계산하고 바뀐 것을 알린다
 tradebot slow history                  # 같은 규칙을 지난 가격에 돌린 성적표 (가장 깊은 하락부터)
+tradebot slow size --total 10000000 --max-loss 2000000   # 견딜 손실에서 최대 비중을 계산해 크기를 정한다
+tradebot slow tasks                    # 할 일 목록. 직접 주문한 뒤 `tradebot slow done <번호>`
 ```
 
 지연 측정 방법과 결과는 [docs/LATENCY.md](docs/LATENCY.md),

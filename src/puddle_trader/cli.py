@@ -772,7 +772,8 @@ def slow_check() -> None:
     """
     from datetime import datetime, timezone
 
-    from .slow import daily, prices
+    from .config import today_kst
+    from .slow import daily, ledger, prices, sizing
     from .slow.settings import SlowConfig
 
     cfg = SlowConfig.load()
@@ -780,15 +781,151 @@ def slow_check() -> None:
         typer.echo("config/slow.yaml 에 점검할 종목 짝(pairs)이 없어요.")
         raise typer.Exit(1)
     conn = _open_db()
+    new_tasks = []
     try:
         result = daily.check(conn, cfg, prices.default_source(cfg.source),
                              datetime.now(timezone.utc))
+        commitment = sizing.current(conn, today_kst())
+        for r in result.pairs:
+            new_tasks += ledger.plan(conn, cfg, r, commitment)
+        waiting = ledger.tasks(conn, "pending")
     finally:
         conn.close()
     for line in daily.sentences(result, cfg):
         typer.echo(line)
     if not result.ok:
         raise typer.Exit(1)
+    if commitment is None:
+        typer.echo("크기를 아직 정하지 않아서 할 일은 만들지 않았어요. "
+                   "`tradebot slow size --total … --max-loss …`")
+    for task in new_tasks:
+        title, body = ledger.notice(task)
+        typer.echo(f"{title}\n  {body}  (끝나면 `tradebot slow done {task.id}`)")
+        _slow_notify(title, body)
+    old = [t for t in waiting if t.id not in {n.id for n in new_tasks}]
+    if old:
+        typer.echo("밀린 할 일: " + ", ".join(f"{t.id}번 {ledger.headline(t)}" for t in old))
+
+
+def _slow_notify(title: str, body: str) -> None:
+    """알림을 켜 두었으면 보낸다. 보내지 못해도 점검 결과는 그대로다."""
+    from . import notify
+
+    ncfg = notify.NotifyConfig.from_env()
+    if not ncfg.ready:
+        return
+    try:
+        notify.send(ncfg, title, body)
+    except notify.NotifyError as exc:
+        typer.echo(f"  (알림을 보내지 못했어요: {exc})")
+
+
+@slow_app.command("size")
+def slow_size(
+    total: float = typer.Option(0, "--total", help="이 방식에 쓸 전체 금액 (원)"),
+    max_loss: float = typer.Option(0, "--max-loss", help="견딜 수 있는 가장 큰 손실 (원)"),
+    trend_weight: float = typer.Option(-1, "--trend-weight",
+                                       help="추세 주머니의 비중 (0~1). 비우면 낼 수 있는 최대"),
+    panic_weight: float = typer.Option(0, "--panic-weight",
+                                       help="공포 주간 주머니의 비중 (0~1). 0 이면 끔"),
+    pledge: str = typer.Option("", "--pledge", help="자기 말로 적는 약속 한 줄"),
+) -> None:
+    """크기를 정한다. 견딜 손실을 지난 기록의 가장 깊은 하락으로 나눠 최대 비중을 계산한다.
+
+    옵션 없이 부르면 지금 정해 둔 크기와 가장 나빴던 경우만 보여 준다.
+    늘리는 변경은 다음 거래일부터 적용된다.
+    """
+    from .config import today_kst
+    from .slow import ledger, sizing
+    from .slow.settings import SlowConfig
+
+    cfg = SlowConfig.load()
+    conn = _open_db()
+    try:
+        pair = cfg.pairs[0]
+        try:
+            worst = sizing.worst_case(conn, cfg, pair)
+        except sizing.SizingError as exc:
+            typer.echo(str(exc))
+            raise typer.Exit(1) from None
+        made = "일부는 계산으로 만든 값" if worst.synthetic else "실제 가격"
+        typer.echo(f"[{pair.name}] 지난 기록에서 가장 나빴던 경우 ({worst.since} 부터, {made})")
+        typer.echo(f"  추세 주머니 ({pair.hold}): 가장 깊은 하락 −{worst.trend_drawdown:.0%}")
+        typer.echo(f"  공포 주간 주머니 ({pair.panic_symbol}): 한 번에 −{worst.panic_trade:.0%}")
+        today = today_kst()
+        if total > 0 or max_loss > 0:
+            try:
+                c = sizing.commit(conn, worst, today, total=total, max_loss=max_loss,
+                                  trend_weight=None if trend_weight < 0 else trend_weight,
+                                  panic_weight=panic_weight, pledge=pledge)
+            except sizing.SizingError as exc:
+                typer.echo(f"받지 않았어요: {exc}")
+                raise typer.Exit(1) from None
+            when = ("오늘부터 적용돼요" if c.effective_from <= today else
+                    f"늘리는 변경이라 {c.effective_from} 부터 적용돼요")
+            typer.echo(f"저장했어요. {when}.")
+        for label, c in (("지금", sizing.current(conn, today)),
+                         ("기다리는 변경", sizing.waiting(conn, today))):
+            if c is None:
+                continue
+            loss = sizing.worst_loss(c.total_amount, c.trend_weight, c.panic_weight, worst)
+            typer.echo(f"{label}: 전체 {c.total_amount:,.0f}원 · 견딜 손실 {c.max_loss:,.0f}원")
+            typer.echo(f"  추세 주머니 {c.trend_weight:.0%} ({ledger.won(c.trend_amount)}) · "
+                       f"공포 주간 주머니 {c.panic_weight:.0%} ({ledger.won(c.panic_amount)})")
+            typer.echo(f"  지난 기록의 가장 나빴던 경우를 다시 겪으면 약 {loss:,.0f}원을 잃어요")
+            if c.pledge:
+                typer.echo(f"  내가 적은 약속: {c.pledge}")
+        if sizing.current(conn, today) is None and sizing.waiting(conn, today) is None:
+            limit = sizing.max_trend_weight(1.0, 0.2, 0.0, worst)
+            typer.echo("아직 정하지 않았어요. 예: 전체의 20%까지 견딘다면 추세 주머니는 최대 "
+                       f"{limit:.0%}예요.")
+        typer.echo("앞으로 더 나쁜 일이 없다는 보장은 없어요. 계산된 값은 상한입니다.")
+    finally:
+        conn.close()
+
+
+@slow_app.command("tasks")
+def slow_tasks() -> None:
+    """할 일 목록 (대기 중인 것과 최근에 끝난 것)."""
+    from .slow import ledger
+
+    conn = _open_db()
+    try:
+        items = ledger.tasks(conn, limit=20)
+    finally:
+        conn.close()
+    if not items:
+        typer.echo("할 일이 없어요.")
+    label = {"pending": "대기", "done": "했음", "skipped": "안 함", "superseded": "취소됨",
+             "expired": "버림"}
+    for t in items:
+        late = " (늦음)" if t.late else ""
+        typer.echo(f"{t.id:3d}번 [{label.get(t.status, t.status)}] {t.due_day} "
+                   f"{ledger.headline(t)}{late} · {t.reason}")
+
+
+@slow_app.command("done")
+def slow_done(
+    task_id: int,
+    price: float = typer.Option(0, "--price", help="체결 가격 (선택)"),
+    qty: float = typer.Option(0, "--qty", help="수량 (선택)"),
+    skip: bool = typer.Option(False, "--skip", help="하지 않기로 했다고 적는다"),
+) -> None:
+    """할 일을 직접 한 뒤 '했어요'라고 적는다. 주문은 토스 앱에서 직접 넣는다."""
+    from .config import today_kst
+    from .slow import ledger
+
+    conn = _open_db()
+    try:
+        task = ledger.mark(conn, task_id, "skipped" if skip else "done", today_kst(),
+                           price or None, qty or None)
+    except ValueError as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(1) from None
+    finally:
+        conn.close()
+    typer.echo(f"{task.id}번을 {'하지 않은 것으로' if skip else '한 것으로'} 적었어요: "
+               f"{ledger.headline(task)}")
 
 
 @slow_app.command("history")
