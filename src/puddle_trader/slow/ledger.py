@@ -9,7 +9,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from . import calendar, prices, rules
+from . import calendar, marks, prices, rules
 from .daily import PairResult
 from .settings import Pair, SlowConfig
 from .sizing import Commitment
@@ -36,6 +36,8 @@ class Task:
     price: float | None = None
     qty: float | None = None
     note: str = ""
+    mode: str = marks.PRACTICE      # 이 일이 만들어졌을 때 연습이었는지 직접이었는지
+    kind: str = "rule"              # rule = 규칙의 상태 때문에, size = 주머니를 0 으로 정해서
 
 
 def _task(r: sqlite3.Row) -> Task:
@@ -43,42 +45,62 @@ def _task(r: sqlite3.Row) -> Task:
                 date.fromisoformat(r["signal_day"]), date.fromisoformat(r["due_day"]),
                 r["reason"], r["status"], bool(r["late"]),
                 date.fromisoformat(r["done_day"]) if r["done_day"] else None,
-                r["price"], r["qty"], r["note"])
+                r["price"], r["qty"], r["note"], r["mode"], r["kind"])
 
 
-def tasks(conn: sqlite3.Connection, status: str | None = None, limit: int = 50) -> list[Task]:
-    if status:
-        rows = conn.execute("SELECT * FROM slow_tasks WHERE status = ? ORDER BY id DESC LIMIT ?",
-                            (status, limit)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM slow_tasks ORDER BY id DESC LIMIT ?",
-                            (limit,)).fetchall()
+def tasks(conn: sqlite3.Connection, status: str | None = None, limit: int = 50,
+          mode: str | None = None) -> list[Task]:
+    """할 일 목록 (최근 것부터). mode 를 주면 연습 또는 직접의 것만."""
+    where, args = [], []
+    for column, value in (("status", status), ("mode", mode)):
+        if value:
+            where.append(f"{column} = ?")
+            args.append(value)
+    rows = conn.execute(
+        "SELECT * FROM slow_tasks" + (" WHERE " + " AND ".join(where) if where else "")
+        + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
     return [_task(r) for r in rows]
 
 
 def _last(conn: sqlite3.Connection, pair: str, sleeve: str, status: str) -> Task | None:
     row = conn.execute(
-        "SELECT * FROM slow_tasks WHERE pair = ? AND sleeve = ? AND status = ? "
-        "ORDER BY id DESC LIMIT 1", (pair, sleeve, status)).fetchone()
+        "SELECT * FROM slow_tasks WHERE pair = ? AND sleeve = ? AND status = ? AND mode = ? "
+        "ORDER BY id DESC LIMIT 1", (pair, sleeve, status, marks.mode(conn))).fetchone()
     return _task(row) if row else None
 
 
 def holding(conn: sqlite3.Connection, pair: str, sleeve: str) -> Task | None:
-    """이 주머니가 지금 들고 있다고 보는가. 마지막으로 '했어요'가 매수면 그 할 일을 돌려준다."""
+    """이 주머니가 지금 들고 있다고 보는가. 마지막으로 '했어요'가 매수면 그 할 일을 돌려준다.
+
+    연습과 직접은 따로 센다. 연습 때 '했어요'로 적은 것은 직접 하는 기록의 보유가 아니다.
+    """
     done = _last(conn, pair, sleeve, "done")
     return done if done and done.action == BUY else None
 
 
 def _add(conn: sqlite3.Connection, pair: str, sleeve: str, action: str, symbol: str,
          amount: float | None, signal_day: date, due_day: date, reason: str,
-         late: bool = False) -> Task | None:
+         late: bool = False, kind: str = "rule") -> Task | None:
     cur = conn.execute(
         "INSERT OR IGNORE INTO slow_tasks(pair, sleeve, action, symbol, amount, signal_day, "
-        "due_day, reason, late) VALUES (?,?,?,?,?,?,?,?,?)",
+        "due_day, reason, late, mode, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (pair, sleeve, action, symbol, amount, signal_day.isoformat(), due_day.isoformat(),
-         reason, int(late)))
+         reason, int(late), marks.mode(conn), kind))
     if not cur.rowcount:
-        return None                      # 같은 날 같은 일을 이미 만들었다
+        # 같은 날 같은 일을 이미 만들었다. 거뒀던 일이면(크기를 0 으로 했다가 되돌림, 연습과
+        # 직접을 오감) 되살린다. 사람이 답했거나 버린 일은 다시 만들지 않는다.
+        row = conn.execute(
+            "SELECT * FROM slow_tasks WHERE pair = ? AND sleeve = ? AND action = ? "
+            "AND signal_day = ? AND mode = ?",
+            (pair, sleeve, action, signal_day.isoformat(), marks.mode(conn))).fetchone()
+        if row is None or row["status"] != "superseded":
+            return None
+        conn.execute(
+            "UPDATE slow_tasks SET status = 'pending', note = '', amount = ?, due_day = ?, "
+            "reason = ?, late = ?, kind = ? WHERE id = ?",
+            (amount, due_day.isoformat(), reason, int(late), kind, row["id"]))
+        return _task(conn.execute("SELECT * FROM slow_tasks WHERE id = ?",
+                                  (row["id"],)).fetchone())
     return _task(conn.execute("SELECT * FROM slow_tasks WHERE id = ?",
                               (cur.lastrowid,)).fetchone())
 
@@ -106,17 +128,18 @@ def trade_index(task: Task, days: tuple[date, ...]) -> int | None:
 def declined(conn: sqlite3.Connection) -> list[Task]:
     """'안 했어요'로 적은 채 남아 있는 일 (그 주머니에서 그 뒤에 다른 일이 없는 것)."""
     rows = conn.execute(
-        "SELECT * FROM slow_tasks t WHERE status = 'skipped' AND NOT EXISTS ("
-        "SELECT 1 FROM slow_tasks n WHERE n.pair = t.pair AND n.sleeve = t.sleeve AND n.id > t.id"
-        ") ORDER BY id").fetchall()
+        "SELECT * FROM slow_tasks t WHERE status = 'skipped' AND mode = ? AND NOT EXISTS ("
+        "SELECT 1 FROM slow_tasks n WHERE n.pair = t.pair AND n.sleeve = t.sleeve "
+        "AND n.mode = t.mode AND n.id > t.id) ORDER BY id", (marks.mode(conn),)).fetchall()
     return [_task(r) for r in rows]
 
 
 def _answered(conn: sqlite3.Connection, pair: str, sleeve: str) -> Task | None:
     """이 주머니에서 사람이 마지막으로 답한 일 ('했어요' 또는 '안 했어요')."""
     row = conn.execute(
-        "SELECT * FROM slow_tasks WHERE pair = ? AND sleeve = ? AND status IN ('done','skipped') "
-        "ORDER BY id DESC LIMIT 1", (pair, sleeve)).fetchone()
+        "SELECT * FROM slow_tasks WHERE pair = ? AND sleeve = ? AND mode = ? "
+        "AND status IN ('done','skipped') ORDER BY id DESC LIMIT 1",
+        (pair, sleeve, marks.mode(conn))).fetchone()
     return _task(row) if row else None
 
 
@@ -125,13 +148,16 @@ def _declined(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair, sleeve: str
     """사람이 '안 했어요'라고 답한 일을 날마다 다시 만들지 않는다.
 
     추세 규칙 때문에 생긴 일은 규칙의 상태가 한 번 반대로 갔다가 돌아오면 새 신호로 보고
-    다시 만든다. 그 밖의 일은 사람이 다시 열 때까지 그대로 둔다.
+    다시 만든다. 크기를 0 으로 정해서 생긴 일과 공포 주간의 파는 일은 사람이 다시 열 때까지
+    그대로 둔다. 규칙 때문에 거절한 일이 크기 때문에 생기는 일을 막지는 않는다 (그 반대도).
     """
     last = _answered(conn, pair.name, sleeve)
     if last is None or last.status != "skipped" or last.action != action:
         return False
-    if sleeve != TREND or not by_rule:
+    if sleeve != TREND:
         return True
+    if not by_rule or last.kind != "rule":
+        return not by_rule and last.kind == "size"
     opposite = rules.CASH if action == BUY else rules.HOLD
     flipped = conn.execute(
         "SELECT 1 FROM slow_signals WHERE rule = 'trend' AND pair = ? AND rules_hash = ? "
@@ -151,7 +177,7 @@ def plan(conn: sqlite3.Connection, cfg: SlowConfig, result: PairResult,
         return []
     pair, day = result.pair, result.day
     due = calendar.next_market_day(day, cfg.calendar)
-    new: list[Task] = []
+    new: list[Task] = resize_pending(conn, commitment)     # 크기를 바꿨으면 금액부터 맞춘다
 
     # ---- 추세 주머니: 규칙의 상태와 내가 한 일을 맞춘다 ---------------------------
     if result.trend is not None:
@@ -183,7 +209,7 @@ def plan(conn: sqlite3.Connection, cfg: SlowConfig, result: PairResult,
                 else:
                     why = "규칙은 지금 '현금으로 있기'예요 (아직 팔지 않았어요)"
                 t = _add(conn, pair.name, TREND, SELL, held.symbol, None, changed, due, why,
-                         late=changed < day)
+                         late=changed < day, kind="size" if rule_hold else "rule")
                 new += [t] if t else []
 
     # ---- 공포 주간 주머니 -----------------------------------------------------
@@ -222,6 +248,25 @@ def plan(conn: sqlite3.Connection, cfg: SlowConfig, result: PairResult,
     return new
 
 
+def resize_pending(conn: sqlite3.Connection, commitment: Commitment) -> list[Task]:
+    """대기 중인 '사세요'의 금액을 지금의 크기에 맞춘다. 바뀐 일을 돌려준다.
+
+    크기를 줄였는데 예전 금액으로 사라고 남아 있으면 안 된다. 0 으로 줄인 것은 여기서
+    다루지 않는다 (plan 이 그 일을 거둔다).
+    """
+    changed: list[Task] = []
+    for t in tasks(conn, "pending", mode=marks.mode(conn)):
+        target = commitment.trend_amount if t.sleeve == TREND else commitment.panic_amount
+        if t.action != BUY or target <= 0 or t.amount is None or abs(t.amount - target) < 1:
+            continue
+        conn.execute("UPDATE slow_tasks SET amount = ?, note = ? WHERE id = ?",
+                     (target, f"크기를 바꿔서 금액이 달라졌어요 (전에는 {won(t.amount)})", t.id))
+        changed.append(_task(conn.execute("SELECT * FROM slow_tasks WHERE id = ?",
+                                          (t.id,)).fetchone()))
+    conn.commit()
+    return changed
+
+
 def reopen(conn: sqlite3.Connection, cfg: SlowConfig, task_id: int) -> Task:
     """'안 했어요'로 적은 일을 다시 할 일로 되돌린다.
 
@@ -233,8 +278,11 @@ def reopen(conn: sqlite3.Connection, cfg: SlowConfig, task_id: int) -> Task:
     task = _task(row)
     if task.status != "skipped":
         raise ValueError(f"{task_id}번은 '안 했어요'로 적은 일이 아니에요 ({task.status})")
-    newer = conn.execute("SELECT 1 FROM slow_tasks WHERE pair = ? AND sleeve = ? AND id > ?",
-                         (task.pair, task.sleeve, task.id)).fetchone()
+    if task.mode != marks.mode(conn):
+        raise ValueError("연습과 직접을 바꾸기 전의 일이라 다시 열 수 없어요")
+    newer = conn.execute(
+        "SELECT 1 FROM slow_tasks WHERE pair = ? AND sleeve = ? AND mode = ? AND id > ?",
+        (task.pair, task.sleeve, task.mode, task.id)).fetchone()
     if newer:
         raise ValueError("그 뒤에 같은 주머니의 다른 일이 있어서 다시 열 수 없어요")
     pair = next((p for p in cfg.pairs if p.name == task.pair), None)
@@ -289,6 +337,8 @@ def headline(task: Task) -> str:
 def notice(task: Task) -> tuple[str, str]:
     """알림의 (제목, 본문). 접속 코드나 키는 넣지 않는다."""
     late = " 정해진 날보다 늦었지만 규칙은 그대로예요." if task.late else ""
+    if task.note.startswith("크기를 바꿔서"):
+        late += f" {task.note}."
     body = (f"{task.reason}. {task.signal_day} 종가 기준이고, 다음 거래일({task.due_day})에 하는 "
             f"것이 규칙이에요.{late} 주문은 토스 앱에서 직접 넣어 주세요. 이 프로그램은 주문을 "
             "넣지 않습니다.")

@@ -773,8 +773,7 @@ def slow_check() -> None:
     """
     from datetime import datetime, timezone
 
-    from .config import today_kst
-    from .slow import prices, runner
+    from .slow import calendar, prices, runner
     from .slow.settings import SlowConfig
 
     cfg = SlowConfig.load()
@@ -784,7 +783,7 @@ def slow_check() -> None:
     conn = _open_db()
     try:
         out = runner.run(conn, cfg, prices.default_source(cfg.source),
-                         datetime.now(timezone.utc), today_kst())
+                         datetime.now(timezone.utc), calendar.slow_day())
     finally:
         conn.close()
     for line in runner.lines(out, cfg):
@@ -823,8 +822,7 @@ def slow_size(
     옵션 없이 부르면 지금 정해 둔 크기와 가장 나빴던 경우만 보여 준다.
     늘리는 변경은 다음 거래일부터 적용된다.
     """
-    from .config import today_kst
-    from .slow import ledger, runner, sizing
+    from .slow import calendar, ledger, runner, sizing
     from .slow.settings import SlowConfig
 
     cfg = SlowConfig.load()
@@ -843,8 +841,9 @@ def slow_size(
         typer.echo(f"[{pair.name}] 지난 기록에서 가장 나빴던 경우 ({worst.since} 부터, {made})")
         typer.echo(f"  추세 주머니 ({pair.hold}): 가장 깊은 하락 −{worst.trend_drawdown:.0%}")
         typer.echo(f"  공포 주간 주머니 ({pair.panic_symbol}): 한 번에 −{worst.panic_trade:.0%}")
-        today = today_kst()
+        today = calendar.slow_day()
         if total > 0 or max_loss > 0:
+            before = sizing.current(conn, today)
             try:
                 c = sizing.commit(conn, worst, today, total=total, max_loss=max_loss,
                                   trend_weight=None if trend_weight < 0 else trend_weight,
@@ -857,6 +856,8 @@ def slow_size(
             when = ("오늘부터 적용돼요" if c.effective_from <= today else
                     f"늘리는 변경이라 {c.effective_from} 부터 적용돼요")
             typer.echo(f"저장했어요. {when}.")
+            for note in runner.size_changed(conn, cfg, before, c, today):
+                typer.echo(f"  {note}")
         for label, c in (("지금", sizing.current(conn, today)),
                          ("기다리는 변경", sizing.waiting(conn, today))):
             if c is None:
@@ -1034,14 +1035,13 @@ def _slow_report(cfg, pair, trend: dict, panic: dict) -> list[str]:
 @slow_app.command("follow")
 def slow_follow() -> None:
     """따라가기 기록: 크기를 정한 날부터 '규칙대로였다면'과 '내 기록'을 달마다 나란히 보여 준다."""
-    from .config import today_kst
-    from .slow import runner, sizing, track
+    from .slow import calendar, runner, sizing, track
     from .slow.settings import SlowConfig
 
     cfg = SlowConfig.load()
     conn = _open_db()
     try:
-        c = sizing.current(conn, today_kst())
+        c = sizing.current(conn, calendar.slow_day())
         f = track.follow(conn, cfg, cfg.pairs[0], c) if cfg.pairs else None
         now_mode = runner.mode(conn)
     finally:
@@ -1087,15 +1087,19 @@ def slow_mode(
     practice: bool = typer.Option(False, "--practice", help="연습으로 따라가는 것으로 바꾼다"),
 ) -> None:
     """연습으로 따라가는지, 직접 주문하며 따라가는지 적어 둔다. 어느 쪽이든 주문은 넣지 않는다."""
+    from .config import today_kst
     from .slow import runner
 
     conn = _open_db()
     try:
-        if real != practice:
-            runner.mark_set(conn, "mode", "real" if real else "practice")
+        changed = real != practice and runner.set_mode(
+            conn, "real" if real else "practice", today_kst())
         now_mode = runner.mode(conn)
     finally:
         conn.close()
+    if changed:
+        typer.echo("바꿨어요. 연습과 직접의 기록은 섞지 않아요: 따라가기 기록을 오늘부터 새로 "
+                   "세고, 대기 중이던 일은 거뒀습니다. `tradebot slow check` 를 한 번 돌려 주세요.")
     typer.echo("지금은 직접 주문하며 따라가는 중이에요. 알림에 [연습] 표시가 붙지 않아요."
                if now_mode == "real" else
                "지금은 연습으로 따라가는 중이에요. 실제 돈 없이 알림과 '했어요'만 해 봅니다.")

@@ -105,6 +105,7 @@ def commit(conn: sqlite3.Connection, worst: Worst, today: date, *, total: float,
 
     처음 정하는 것과 줄이는 변경은 오늘부터, 늘리는 변경(전체 금액, 견딜 손실, 어느 주머니든
     비중)은 다음 거래일부터 적용한다. 손실을 만회하려고 그날 크기를 키우는 일을 막는다.
+    today 는 calendar.slow_day() 로 준다 (미국장이 끝난 뒤의 아침에 넘어가는 하루).
     drawdown: 내 기록이 고점에서 내려와 있는 정도(0 또는 음수). block_below 넘게 내려와
     있으면 늘리는 변경은 받지 않는다.
     """
@@ -114,9 +115,9 @@ def commit(conn: sqlite3.Connection, worst: Worst, today: date, *, total: float,
         raise SizingError("견딜 손실이 전체 금액보다 클 수는 없어요")
     if not 0 <= panic_weight <= 1:
         raise SizingError("공포 주간 주머니의 비중은 0~100% 사이여야 해요")
+    panic_weight = round(panic_weight, 4)        # 0.01% 단위. 화면이 보여 준 값과 같아야 한다
     limit = max_trend_weight(total, max_loss, panic_weight, worst)
-    if trend_weight is None:
-        trend_weight = limit
+    trend_weight = limit if trend_weight is None else round(trend_weight, 4)
     if not 0 <= trend_weight <= 1 or trend_weight + panic_weight > 1 + 1e-9:
         raise SizingError("두 주머니의 비중을 합쳐 100%를 넘을 수 없어요")
     loss = worst_loss(total, trend_weight, panic_weight, worst)
@@ -132,6 +133,18 @@ def commit(conn: sqlite3.Connection, worst: Worst, today: date, *, total: float,
         raise SizingError(
             f"지금은 내 기록이 고점에서 {-drawdown:.0%} 내려와 있어요. 내려와 있는 동안에는 크기를 "
             "늘릴 수 없어요 (손실을 만회하려고 키우는 것이 가장 흔한 사고예요). 줄이는 것은 돼요")
+    same = base is not None and not grows and (
+        abs(total - base.total_amount) < 1e-6 and abs(max_loss - base.max_loss) < 1e-6
+        and abs(trend_weight - base.trend_weight) < 1e-9
+        and abs(panic_weight - base.panic_weight) < 1e-9)
+    if same:                         # 약속 문장만 고친 것이다. 따라가기 기록을 새로 세지 않는다
+        conn.execute("UPDATE slow_commitments SET pledge = ? WHERE id = ?",
+                     (pledge.strip()[:200], base.id))
+        conn.execute("DELETE FROM slow_commitments WHERE effective_from > ?",
+                     (today.isoformat(),))
+        conn.commit()
+        return Commitment(base.id, base.effective_from, total, max_loss, trend_weight,
+                          panic_weight, pledge.strip()[:200])
     start = next_weekday(today) if grows else today
     conn.execute("DELETE FROM slow_commitments WHERE effective_from > ?", (today.isoformat(),))
     cur = conn.execute(

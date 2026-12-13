@@ -618,12 +618,22 @@ def test_size_and_task_commands(tmp_path, monkeypatch):
     assert out.exit_code == 0 and "한 것으로 적었어요" in out.output
     assert runner.invoke(cli.app, ["slow", "done", "1"]).exit_code == 1
     assert "1번 [했음]" in runner.invoke(cli.app, ["slow", "tasks"]).output
-    # 알림을 켜 둔 상태에서 새 할 일이 생기면 한 번 알린다
-    assert "직접 주문하며 따라가는 중" in runner.invoke(cli.app, ["slow", "mode", "--real"]).output
+    # 직접 하는 것으로 바꾸면 연습 때 '했어요'로 적은 것은 넘어오지 않는다: 사라는 일부터 다시
+    out = runner.invoke(cli.app, ["slow", "mode", "--real"])
+    assert "직접 주문하며 따라가는 중" in out.output and "섞지 않아요" in out.output
+    out = runner.invoke(cli.app, ["slow", "check"])
+    assert "[할 일 있음] QLD 를 약 50만원어치 사세요" in out.output  # 직접 하는 중에는 표시 없음
+    assert sent == ["[할 일 있음] QLD 를 약 50만원어치 사세요"]        # 알림을 켜 두었으면 한 번
+    assert runner.invoke(cli.app, ["slow", "done", "2"]).exit_code == 0
     data["QQQ"] = (days, [*closes[:-1], closes[-1] * 0.5])           # 크게 빠져 현금으로 바뀜
     out = runner.invoke(cli.app, ["slow", "check"])
-    assert "[할 일 있음] QLD 를 모두 파세요" in out.output              # 직접 하는 중에는 표시 없음
+    assert "[할 일 있음] QLD 를 모두 파세요" in out.output
     assert "[할 일 있음] QLD 를 모두 파세요" in sent
+    # 연습으로 되돌리면 연습 때의 기록이 다시 쓰인다 (연습으로는 아직 들고 있다)
+    assert "연습으로 따라가는 중" in runner.invoke(cli.app, ["slow", "mode", "--practice"]).output
+    out = runner.invoke(cli.app, ["slow", "check"])
+    assert "[연습 · 할 일 있음] QLD 를 모두 파세요" in out.output
+    runner.invoke(cli.app, ["slow", "mode", "--real"])
     out = runner.invoke(cli.app, ["slow", "follow"])
     assert out.exit_code == 0 and "첫 거래일의 종가가 들어오면" in out.output   # 오늘 정한 크기
     # 위에서 이미 기록한 날의 가격을 바꿨으므로, 규칙 대조가 그 날을 찾아낸다
@@ -711,13 +721,20 @@ def test_slow_screen_shows_state_size_and_tasks(served_slow):
     assert [j["status"] for j in steps] == ["done", "done", "done", "current", "locked"]
     # 연습인지 직접 하는지는 사람이 정한다. 프로그램이 넘겨 주지 않는다
     assert api.post("/api/slow/mode", {"mode": "live"})[0] == 400
+    from test_ui import wait_for
+
+    idle = lambda: app.slow_task.snapshot()["state"] != "running"       # noqa: E731
     assert api.post("/api/slow/mode", {"mode": "real"})[1] == {"mode": "real"}
-    steps = api.get("/api/slow")[1]["steps"]
-    assert steps[3]["status"] == "done" and steps[4]["status"] == "current"
+    wait_for(idle)                                    # 바꾸면 할 일을 다시 만들려고 스스로 점검한다
+    body = api.get("/api/slow")[1]
+    assert body["steps"][3]["status"] == "done" and body["steps"][4]["status"] == "current"
+    assert [t["headline"] for t in body["tasks"]] == ["QLD 를 약 20만원어치 사세요"]
     assert api.post("/api/slow/mode", {"mode": "practice"})[1] == {"mode": "practice"}
-    # 점검하면 할 일이 생긴다 (규칙은 들고 있기인데 산 적이 없다)
-    assert "할 일 1개" in run_check(app, api)["message"]
+    wait_for(idle)
+    # 직접 하던 때의 대기 중인 일은 거두고, 연습의 할 일을 새로 만든다
     tasks = api.get("/api/slow")[1]["tasks"]
+    assert len(tasks) == 1 and tasks[0]["mode"] == "practice"
+    assert "할 일은 없어요" in run_check(app, api)["message"]
     assert [t["headline"] for t in tasks] == ["QLD 를 약 20만원어치 사세요"]
     # '했어요'
     assert api.post("/api/slow/task", {"id": 999, "status": "done"})[0] == 400
@@ -1155,3 +1172,138 @@ def test_a_task_left_undone_is_reminded_once_and_then_only_shown(conn, monkeypat
     assert run(314).notices == []                                      # 그 뒤로는 화면에만
     runner.mark_set(conn, "mode", "real")
     assert runner.remind_notice(task, practice=False)[0].startswith("[밀린 할 일]")
+
+
+# ---- 독립 검토가 찾은 것들 -------------------------------------------------------------
+def test_shrinking_the_size_does_not_clear_the_drawdown_or_the_loss_so_far(conn):
+    """크기를 조금 줄이는 것만으로 '하락 중에는 늘릴 수 없다'가 풀리면 안 된다."""
+    days, _closes, _hold = stored_market(conn)
+    first = promise(conn, days[300], trend=0.5, max_loss=800_000)
+    buy = ledger._add(conn, PAIR.name, "trend", "buy", "QLD", 5_000_000, days[300], days[301],
+                      "처음")
+    ledger.mark(conn, buy.id, "done", days[301])
+    before = track.follow(conn, CFG, PAIR, first)
+    assert before["mine"].drawdown < -runner.DRAWDOWN_BLOCK and before["carried_loss"] == 0
+    lost = runner.lost_now(first, before)
+    assert lost > 800_000                                              # 견딜 손실을 넘었다
+    # 마지막 날에 3% 로 줄인다: 새 기록이지만 하락과 잃은 금액은 이어받는다
+    small = promise(conn, days[319], trend=0.03, max_loss=800_000)
+    after = track.follow(conn, CFG, PAIR, small)
+    assert after["days"] == 1 and after["mine"].value == 10_000_000
+    assert after["mine"].drawdown == pytest.approx(before["mine"].drawdown, abs=0.02)
+    assert after["carried_loss"] > 700_000 and runner.lost_now(small, after) >= 800_000
+    down = after["mine"].drawdown
+    with pytest.raises(sizing.SizingError) as err:
+        sizing.commit(conn, WORST, days[319], total=10_000_000, max_loss=8_000_000,
+                      trend_weight=0.6, drawdown=down)
+    assert "내려와 있는 동안에는" in str(err.value)
+    # 연습과 직접을 바꾸면 그날부터 완전히 새로 센다 (연습의 손익은 실제가 아니다)
+    runner.set_mode(conn, "real", days[319])
+    fresh = track.follow(conn, CFG, PAIR, small)
+    assert fresh["carried_loss"] == 0 and fresh["mine"].drawdown == 0
+
+
+def test_editing_only_the_pledge_keeps_the_record_and_weights_are_not_rounded_up(conn):
+    c = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                      trend_weight=0.125)
+    same = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                         trend_weight=0.125, pledge="문장만 고쳤다")
+    assert same.id == c.id and same.effective_from == TODAY and same.pledge == "문장만 고쳤다"
+    assert conn.execute("SELECT COUNT(*) FROM slow_commitments").fetchone()[0] == 1
+    assert sizing.current(conn, TODAY).pledge == "문장만 고쳤다"
+    # 화면은 12.5 를 그대로 보여 준다. 13 으로 올려 보내면 늘리는 변경이 된다
+    grown = sizing.commit(conn, WORST, TODAY, total=10_000_000, max_loss=2_000_000,
+                          trend_weight=0.13)
+    assert grown.effective_from > TODAY
+
+
+def test_a_pending_buy_follows_a_size_change(conn):
+    days, _ = market()
+    big = commitment()
+    buy = ledger.plan(conn, CFG, checked(conn, 312), big)[0]
+    assert buy.amount == 2_500_000
+    small = commitment(trend=0.05)
+    notes = runner.size_changed(conn, CFG, big, small, TODAY)          # 화면에서 줄인 직후
+    assert notes == ["대기 중인 할 일의 금액을 바꿨어요: QLD 를 약 50만원어치 사세요"]
+    row = ledger.tasks(conn, "pending")[0]
+    assert row.id == buy.id and row.amount == 500_000 and "전에는 약 250만원" in row.note
+    # 점검이 맞출 때는 새 금액으로 다시 알린다
+    again = ledger.plan(conn, CFG, checked(conn, 313), big)
+    assert [(t.id, t.amount) for t in again] == [(buy.id, 2_500_000)]
+    assert "금액이 달라졌어요" in ledger.notice(again[0])[1]
+    # 들고 있는 채로 줄이면, 줄인 만큼은 직접 팔아야 한다고 말해 준다
+    ledger.mark(conn, buy.id, "done", days[312])
+    notes = runner.size_changed(conn, CFG, big, small, TODAY)
+    assert len(notes) == 1 and "약 200만원어치" in notes[0] and "직접 팔아야" in notes[0]
+
+
+def test_practice_marks_do_not_become_a_real_position(conn):
+    days, _ = market()
+    c = commitment()
+    buy = ledger.plan(conn, CFG, checked(conn, 312), c)[0]
+    ledger.mark(conn, buy.id, "done", days[312])                       # 연습으로 '했어요'
+    waiting_sell = ledger.plan(conn, CFG, checked(conn, 320), c)       # 연습의 파는 일이 대기 중
+    assert [t.action for t in waiting_sell] == ["sell"]
+    assert runner.set_mode(conn, "real", days[319]) is True
+    assert runner.set_mode(conn, "real", days[319]) is False           # 이미 그 상태다
+    assert ledger.tasks(conn, "pending") == []                         # 대기 중이던 일은 거둔다
+    assert ledger.holding(conn, PAIR.name, "trend") is None            # 실제로는 든 적이 없다
+    assert ledger.plan(conn, CFG, checked(conn, 320), c) == []         # 규칙은 현금: 팔 것이 없다
+    with pytest.raises(ValueError):
+        ledger.reopen(conn, CFG, buy.id)
+    # 연습으로 되돌리면 연습의 기록이 그대로 있다
+    runner.set_mode(conn, "practice", days[319])
+    assert ledger.holding(conn, PAIR.name, "trend").id == buy.id
+    with pytest.raises(ValueError):
+        runner.set_mode(conn, "live", days[319])
+
+
+def test_a_declined_panic_sell_is_not_silent_when_a_new_signal_comes(conn, monkeypatch):
+    days, closes = market()
+    c = commitment(trend=0.0, panic=0.10)
+    monkeypatch.setattr(sizing, "current", lambda conn, today: c)
+    buy = ledger.plan(conn, CFG, checked(conn, 318), c)[0]
+    ledger.mark(conn, buy.id, "done", days[318])
+    more = weekdays(days[0], 324)
+    flat = closes + [closes[-1]] * 4
+    full = FakeSource({"QQQ": (more, flat), "QLD": (more, flat),
+                       "^VIX": (more, [15.0] * 324), "^IRX": (more, [4.0] * 324)})
+    out = runner.run(conn, CFG, full, after_close(more[323]), more[323])
+    sell = next(t for t in out.new_tasks if t.action == "sell")
+    ledger.mark(conn, sell.id, "skipped", more[323])
+    # 한참 뒤에 다시 급락해 신호가 난다
+    later = weekdays(days[0], 334)
+    crash = [*flat, *[flat[-1]] * 5, *[flat[-1] * x for x in (0.97, 0.93, 0.88, 0.84, 0.80)]]
+    fear = [15.0] * 329 + [35.0] * 5
+    src = FakeSource({"QQQ": (later, crash), "QLD": (later, crash), "^VIX": (later, fear),
+                      "^IRX": (later, [4.0] * 334)})
+    out = runner.run(conn, CFG, src, after_close(later[333]), later[333])
+    assert out.result.pairs[0].panic_days and out.new_tasks == []
+    titles = [t for t, _ in out.notices]
+    assert titles == ["[확인 필요] 공포 주간 신호가 났지만 할 일을 만들지 않았어요"]
+    assert "다시 할 일로" in out.notices[0][1]
+    again = runner.run(conn, CFG, src, after_close(later[333]), later[333])
+    assert again.notices == []                                         # 신호마다 한 번만
+
+
+def test_a_size_sell_is_not_blocked_by_an_older_declined_rule_sell(conn):
+    days, _ = market()
+    c = commitment()
+    buy = ledger.plan(conn, CFG, checked(conn, 312), c)[0]
+    ledger.mark(conn, buy.id, "done", days[312])
+    # 규칙이 판다고 한 일을 거절한 적이 있다 (그 뒤 규칙은 다시 들고 있기)
+    old = ledger._add(conn, PAIR.name, "trend", "sell", "QLD", None, days[300], days[301], "예전")
+    ledger.mark(conn, old.id, "skipped", days[301])
+    sell = ledger.plan(conn, CFG, checked(conn, 313), commitment(trend=0.0))
+    assert [(t.action, t.kind) for t in sell] == [("sell", "size")]
+
+
+def test_the_slow_day_turns_over_after_the_us_close():
+    from puddle_trader.slow import calendar
+
+    kst = timezone(timedelta(hours=9))
+    assert calendar.slow_day(datetime(2026, 12, 14, 23, 59, tzinfo=kst)) == date(2026, 12, 14)
+    # 자정을 넘겨도 미국장이 끝나기 전(한국 시간 07:30 전)에는 아직 어제다
+    assert calendar.slow_day(datetime(2026, 12, 15, 0, 5, tzinfo=kst)) == date(2026, 12, 14)
+    assert calendar.slow_day(datetime(2026, 12, 15, 7, 29, tzinfo=kst)) == date(2026, 12, 14)
+    assert calendar.slow_day(datetime(2026, 12, 15, 7, 30, tzinfo=kst)) == date(2026, 12, 15)

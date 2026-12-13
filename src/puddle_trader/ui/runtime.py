@@ -555,8 +555,7 @@ class UiApp:
         auto_now: 정해 둔 시각의 자동 점검이면 그때의 한국 시각. 점검이 끝까지 됐을 때만
         '오늘은 했다'고 적는다. 못 했으면 조금 뒤에 다시 하고, 그날 처음 한 번은 알린다.
         """
-        from ..config import today_kst
-        from ..slow import prices, runner
+        from ..slow import calendar, prices, runner
         from ..slow.settings import SlowConfig
 
         def work(task: Task) -> None:
@@ -566,7 +565,7 @@ class UiApp:
                 conn = self.db()
                 try:
                     out = runner.run(conn, cfg, prices.default_source(cfg.source),
-                                     self.slow_now_fn(), today_kst())
+                                     self.slow_now_fn(), calendar.slow_day())
                 finally:
                     conn.close()
             except Exception as exc:

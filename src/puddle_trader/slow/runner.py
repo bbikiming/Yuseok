@@ -9,7 +9,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from . import audit, daily, ledger, prices, sizing, track
+from . import audit, daily, ledger, marks, prices, sizing, track
 from .daily import STATE_TEXT, TREND
 from .settings import SlowConfig
 
@@ -26,24 +26,13 @@ class Outcome:
     sized: bool = False
 
 
-# ---- 한 번만 해야 하는 일의 표시 --------------------------------------------------
-def mark_get(conn: sqlite3.Connection, key: str) -> str | None:
-    row = conn.execute("SELECT value FROM slow_marks WHERE key = ?", (key,)).fetchone()
-    return row[0] if row else None
+# 표시와 연습/직접은 marks 에 있다. 예전 이름으로도 쓸 수 있게 둔다.
+mark_get, mark_set, mode, set_mode = marks.get, marks.put, marks.mode, marks.set_mode
 
 
-def mark_set(conn: sqlite3.Connection, key: str, value: str = "") -> bool:
-    """처음 적는 것이면 True. 이미 있으면 값만 바꾸고 False."""
-    first = mark_get(conn, key) is None
-    conn.execute("INSERT INTO slow_marks(key, value) VALUES (?, ?) "
-                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
-    conn.commit()
-    return first
-
-
-def mode(conn: sqlite3.Connection) -> str:
-    """practice(연습으로 따라가기) 또는 real(직접 주문하며 따라가기). 기본은 연습."""
-    return "real" if mark_get(conn, "mode") == "real" else "practice"
+def lost_now(c: sizing.Commitment, f: dict) -> float:
+    """내 기록 기준으로 지금까지 잃은 금액 (크기를 바꾸기 전에 잃은 것을 더한다)."""
+    return f["carried_loss"] + c.total_amount - f["mine"].value
 
 
 def drawdown_now(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> float:
@@ -54,8 +43,7 @@ def drawdown_now(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> floa
     return f["mine"].drawdown if f and f["mine"] else 0.0
 
 
-def loss_notice(c: sizing.Commitment, value: float, deepest: float | None) -> tuple[str, str]:
-    lost = c.total_amount - value
+def loss_notice(c: sizing.Commitment, lost: float, deepest: float | None) -> tuple[str, str]:
     past = f" 지난 기록에서 이 규칙은 −{deepest:.0%}까지 갔어요." if deepest else ""
     pledge = f' 처음에 적은 약속: "{c.pledge}".' if c.pledge else ""
     return ("[확인 필요] 견딜 손실로 정한 금액에 닿았어요",
@@ -79,7 +67,17 @@ def run(conn: sqlite3.Connection, cfg: SlowConfig, source: prices.PriceSource, n
             out.mismatches.append(m)
             if mark_set(conn, f"audit:{m.day}:{m.rule}", f"{m.recorded}->{m.recomputed}"):
                 out.notices.append(audit_notice(m))
-    out.waiting = [t for t in ledger.tasks(conn, "pending") if t.id in before]
+    fresh = {t.id for t in out.new_tasks}       # 금액이 바뀌어 다시 알리는 일도 여기에 든다
+    out.waiting = [t for t in ledger.tasks(conn, "pending")
+                   if t.id in before and t.id not in fresh]
+    # 공포 주간 신호가 났는데 지난번에 산 것을 팔지 않기로 적어 둔 채라면, 조용히 넘기지 않는다.
+    for r in out.result.pairs:
+        blocked = [t for t in ledger.declined(conn)
+                   if t.sleeve == ledger.PANIC and t.action == ledger.SELL
+                   and t.pair == r.pair.name]
+        if r.panic_days and blocked and c is not None and c.panic_weight > 0 \
+                and mark_set(conn, f"panic_blocked:{r.panic_days[-1]}", today.isoformat()):
+            out.notices.append(panic_blocked_notice(r.panic_days[-1], blocked[0]))
     # 해야 하는 날의 종가가 지나도록 하지 않은 일은 한 번만 더 알린다. 그 뒤로는 화면에만 남긴다.
     latest = max((r.day for r in out.result.pairs if r.day), default=None)
     for t in out.waiting:
@@ -91,14 +89,45 @@ def run(conn: sqlite3.Connection, cfg: SlowConfig, source: prices.PriceSource, n
                             else title, body))
     if c is not None and cfg.pairs:
         f = track.follow(conn, cfg, cfg.pairs[0], c)
-        if f and f["mine"] and f["mine"].value <= c.total_amount - c.max_loss \
+        if f and f["mine"] and lost_now(c, f) >= c.max_loss \
                 and mark_set(conn, f"loss_limit:{c.id}", today.isoformat()):
             try:
                 deepest = sizing.worst_case(conn, cfg, cfg.pairs[0]).trend_drawdown
             except sizing.SizingError:
                 deepest = None
-            out.notices.append(loss_notice(c, f["mine"].value, deepest))
+            out.notices.append(loss_notice(c, lost_now(c, f), deepest))
     return out
+
+
+def size_changed(conn: sqlite3.Connection, cfg: SlowConfig, before: sizing.Commitment | None,
+                 after: sizing.Commitment, today: date) -> list[str]:
+    """크기를 바꾼 직후: 대기 중인 '사세요'의 금액을 맞추고, 사람이 알아야 할 것을 말한다."""
+    notes: list[str] = []
+    if after.effective_from > today:
+        return notes                              # 늘리는 변경은 적용되는 날의 점검에서 맞춘다
+    for t in ledger.resize_pending(conn, after):
+        notes.append(f"대기 중인 할 일의 금액을 바꿨어요: {ledger.headline(t)}")
+    if before is None or not cfg.pairs:
+        return notes
+    pair = cfg.pairs[0]
+    for sleeve, was, now, name in (
+            (ledger.TREND, before.trend_amount, after.trend_amount, "추세 주머니"),
+            (ledger.PANIC, before.panic_amount, after.panic_amount, "공포 주간 주머니")):
+        held = ledger.holding(conn, pair.name, sleeve)
+        if held is not None and 0 < now < was - 1:
+            notes.append(
+                f"{name}에서 들고 있는 {held.symbol} 는 그대로예요. 줄인 만큼"
+                f"({ledger.won(was - now)}어치)은 직접 팔아야 내 기록과 맞아요. 이 일은 따로 "
+                "알리지 않습니다.")
+    return notes
+
+
+def panic_blocked_notice(day: date, declined: ledger.Task) -> tuple[str, str]:
+    return ("[확인 필요] 공포 주간 신호가 났지만 할 일을 만들지 않았어요",
+            f"{day} 종가에 신호가 났어요. 그런데 지난번에 산 {declined.symbol} 를 팔지 않기로 "
+            "적어 두셔서, 내 기록으로는 아직 들고 있어요. 들고 있는 동안에는 새로 사라고 하지 "
+            "않습니다. 이미 파셨으면 화면에서 '다시 할 일로'를 눌러 '했어요'로 적어 주세요. "
+            "이 프로그램은 주문을 넣지 않습니다.")
 
 
 def remind_notice(t: ledger.Task, practice: bool) -> tuple[str, str]:

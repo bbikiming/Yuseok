@@ -27,6 +27,7 @@ from ..config import (
     save_local_overrides,
     today_kst,
 )
+from ..slow import calendar as slow_calendar
 from ..slow import ledger as slow_ledger
 from ..slow import runner as slow_runner
 from ..slow import sizing as slow_sizing
@@ -328,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = app.db()
         try:
             if url.path == "/api/slow":
-                out = slow_view.overview(conn, SlowConfig.load(), today_kst())
+                out = slow_view.overview(conn, SlowConfig.load(), slow_calendar.slow_day())
                 out.update(check=app.slow_task.snapshot(), remote=self._remote(),
                            demo=app.demo)
                 return self._json(out)
@@ -519,7 +520,9 @@ class Handler(BaseHTTPRequestHandler):
                     new_mode = str(body.get("mode", ""))
                     if new_mode not in ("practice", "real"):
                         raise ApiError(400, "practice 또는 real 이어야 해요")
-                    slow_runner.mark_set(conn, "mode", new_mode)
+                    # 연습과 직접의 기록은 섞지 않는다. 대기 중이던 일은 거두고 다시 점검한다.
+                    if slow_runner.set_mode(conn, new_mode, today_kst()):
+                        app.start_slow_check()
                 return self._json({"mode": slow_runner.mode(conn)})
             finally:
                 conn.close()
@@ -545,22 +548,26 @@ class Handler(BaseHTTPRequestHandler):
         if not cfg.pairs:
             raise ApiError(400, "config/slow.yaml 에 점검할 종목 짝(pairs)이 없어요")
         conn = self.app.db()
+        day = slow_calendar.slow_day()
         try:
             worst = slow_sizing.worst_case(conn, cfg, cfg.pairs[0])
             weight = body.get("trend_weight")
+            before = slow_sizing.current(conn, day)
             c = slow_sizing.commit(
-                conn, worst, today_kst(), total=_number(body.get("total"), "전체 금액"),
+                conn, worst, day, total=_number(body.get("total"), "전체 금액"),
                 max_loss=_number(body.get("max_loss"), "견딜 손실"),
                 trend_weight=None if weight in (None, "") else _number(weight, "추세 비중"),
                 panic_weight=_number(body.get("panic_weight") or 0, "공포 주간 비중"),
                 pledge=str(body.get("pledge", "")),
-                drawdown=slow_runner.drawdown_now(conn, cfg, today_kst()),
+                drawdown=slow_runner.drawdown_now(conn, cfg, day),
                 block_below=slow_runner.DRAWDOWN_BLOCK)
+            notes = slow_runner.size_changed(conn, cfg, before, c, day)
         except slow_sizing.SizingError as exc:
             raise ApiError(400, str(exc)) from None
         finally:
             conn.close()
-        return {"from": c.effective_from.isoformat(), "applied": c.effective_from <= today_kst(),
+        return {"from": c.effective_from.isoformat(), "applied": c.effective_from <= day,
+                "notes": notes,
                 "trend_weight": c.trend_weight}
 
 

@@ -12,6 +12,19 @@ from zoneinfo import ZoneInfo
 
 US = "us"
 _NEW_YORK = ZoneInfo("America/New_York")
+_KST = ZoneInfo("Asia/Seoul")
+DAY_STARTS = time(7, 30)      # 천천히의 하루는 한국 시간 이 시각에 넘어간다 (미국장이 끝난 뒤)
+
+
+def slow_day(now: datetime | None = None) -> date:
+    """크기에 대한 약속이 쓰는 '오늘'. 자정이 아니라 미국장이 끝난 뒤의 아침에 넘어간다.
+
+    자정에 넘기면 밤에 늘린 크기가 몇 분 뒤, 같은 미국장 안에서 적용된다. 늘리는 변경은
+    장이 한 번 끝난 뒤에 적용한다는 약속을 지키려는 것이다.
+    """
+    local = (now or datetime.now(_KST)).astimezone(_KST)
+    start = datetime.combine(local.date(), DAY_STARTS, tzinfo=_KST)
+    return local.date() if local >= start else local.date() - timedelta(days=1)
 
 
 def _easter(year: int) -> date:

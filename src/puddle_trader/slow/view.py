@@ -68,7 +68,7 @@ def _commitment(c: sizing.Commitment | None, worst: sizing.Worst | None) -> dict
 
 def _task(t: ledger.Task) -> dict[str, Any]:
     return {"id": t.id, "sleeve": t.sleeve, "action": t.action, "symbol": t.symbol,
-            "amount": t.amount, "signal_day": t.signal_day.isoformat(),
+            "amount": t.amount, "signal_day": t.signal_day.isoformat(), "mode": t.mode,
             "due_day": t.due_day.isoformat(), "reason": t.reason, "status": t.status,
             "late": t.late, "headline": ledger.headline(t),
             "done_day": t.done_day.isoformat() if t.done_day else None, "note": t.note}
@@ -85,11 +85,11 @@ def _follow(f: dict[str, Any] | None, c: sizing.Commitment | None) -> dict[str, 
     def side(s: track.Summary) -> dict[str, float]:
         return {"value": s.value, "change": s.change, "drawdown": s.drawdown}
 
-    mine = f["mine"]
+    mine, lost = f["mine"], runner.lost_now(c, f)
     return {"since": f["since"].isoformat(), "days": f["days"], "rule": side(f["rule"]),
             "mine": side(mine), "monthly": f["monthly"][-12:],
-            "lost": c.total_amount - mine.value, "limit": c.max_loss,
-            "at_limit": mine.value <= c.total_amount - c.max_loss,
+            "lost": lost, "limit": c.max_loss, "at_limit": lost >= c.max_loss,
+            "carried_loss": f["carried_loss"], "carried": f["carried_drawdown"] < 0,
             "in_drawdown": mine.drawdown < -runner.DRAWDOWN_BLOCK}
 
 
@@ -150,7 +150,8 @@ def overview(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> dict[str
             t["text"] = STATE_TEXT[t["state"]]
             t["gap"] = t["close"] / t["average"] - 1
         pairs.append(item)
-    pending = [_task(t) for t in reversed(ledger.tasks(conn, "pending"))]
+    now_mode = runner.mode(conn)
+    pending = [_task(t) for t in reversed(ledger.tasks(conn, "pending", mode=now_mode))]
     latest = max((p["day"] for p in pairs if p["day"]), default="")
     for t in pending:                    # 해야 하는 날의 종가가 이미 지났는가
         t["overdue"] = bool(latest) and latest >= t["due_day"]
@@ -159,12 +160,11 @@ def overview(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> dict[str
     declined = [_task(t) for t in ledger.declined(conn)]
     current = sizing.current(conn, today)
     follow = track.follow(conn, cfg, cfg.pairs[0], current) if cfg.pairs else None
-    done_count = sum(1 for t in ledger.tasks(conn, "done", limit=1000)
+    done_count = sum(1 for t in ledger.tasks(conn, "done", limit=1000, mode=now_mode)
                      if current and t.done_day and t.done_day >= current.effective_from)
     mismatches = [{"day": m.day.isoformat(), "rule": m.rule, "recorded": m.recorded,
                    "recomputed": m.recomputed}
                   for pair in cfg.pairs for m in audit.recheck(conn, cfg, pair)]
-    now_mode = runner.mode(conn)
     read = runner.mark_get(conn, "read_history")
     checked = any(p["trend"] for p in pairs)
     practised = bool(follow) and (follow["days"] >= PRACTICE_DAYS or done_count >= PRACTICE_TASKS)

@@ -5,17 +5,21 @@
 
 저장하지 않고 가격·약속·할 일에서 그때그때 계산한다 (수정 종가가 바뀌어도 어긋나지 않는다).
 크기를 바꾸면 그날부터 새로 센다. 서로 다른 크기의 기록을 한 줄로 잇지 않는다.
+다만 고점 대비 하락과 지금까지 잃은 금액은 이어서 센다. 크기를 조금 줄이는 것만으로
+"하락 중에는 늘릴 수 없다"와 "견딜 손실"이 처음으로 돌아가면 안 되기 때문이다.
+연습과 직접을 바꾸면 그날부터 완전히 새로 센다 (연습의 손익은 실제가 아니다).
 금액은 원으로 적지만 환율은 반영하지 않는다 (달러 기준 수익률을 원 금액에 그대로 곱한다).
 현금으로 있는 돈의 이자는 0 으로 친다.
 """
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
+from itertools import pairwise
 from typing import Any
 
-from . import ledger, prices, rules
+from . import ledger, marks, prices, rules
 from .settings import Pair, SlowConfig
 from .sizing import Commitment
 
@@ -114,14 +118,15 @@ trade_index = ledger.trade_index
 def my_track(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair, c: Commitment,
              signal: prices.Series, hold: prices.Series,
              panic_hold: prices.Series) -> list[Point]:
-    """'했어요'로 적은 일만 반영한 기록."""
+    """'했어요'로 적은 일만 반영한 기록 (지금의 연습 또는 직접에서 적은 것만)."""
     days = signal.days
     s = start_index(days, c)
     if s is None:
         return []
     n = len(days)
     held = {ledger.TREND: [False] * n, ledger.PANIC: [False] * n}
-    done = [t for t in reversed(ledger.tasks(conn, "done", limit=1000)) if t.pair == pair.name]
+    done = [t for t in reversed(ledger.tasks(conn, "done", limit=1000, mode=marks.mode(conn)))
+            if t.pair == pair.name]
     for sleeve, flags in held.items():
         since: int | None = None
         for t in (x for x in done if x.sleeve == sleeve):
@@ -140,10 +145,12 @@ def my_track(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair, c: Commitmen
     return _combine(cfg, c, days, s, held[ledger.TREND], held[ledger.PANIC], hold, panic_hold)
 
 
-def summarize(points: list[Point], start_amount: float) -> Summary | None:
+def summarize(points: list[Point], start_amount: float,
+              peak: float | None = None) -> Summary | None:
+    """peak: 이 기록이 시작할 때 이미 알고 있던 고점 (앞의 기록에서 이어받은 하락이 있을 때)."""
     if not points:
         return None
-    peak = start_amount
+    peak = max(peak or start_amount, start_amount)
     for p in points:
         peak = max(peak, p.value)
     last = points[-1].value
@@ -165,18 +172,57 @@ def monthly(rule: list[Point], mine: list[Point], start_amount: float) -> list[d
     return out
 
 
+def _segments(conn: sqlite3.Connection, c: Commitment) -> list[Commitment]:
+    """c 까지 이어진 약속들을, 각자가 실제로 쓰인 첫날로 고쳐서 돌려준다 (마지막이 c).
+
+    연습과 직접을 바꾼 날보다 앞의 기록은 잇지 않는다.
+    """
+    since = marks.mode_day(conn)
+    rows = conn.execute("SELECT * FROM slow_commitments WHERE id <= ? ORDER BY id",
+                        (c.id,)).fetchall()
+    chain = [Commitment(r["id"], date.fromisoformat(r["effective_from"]), r["total_amount"],
+                        r["max_loss"], r["trend_weight"], r["panic_weight"], r["pledge"])
+             for r in rows if r["id"] != c.id] + [c]
+    out: list[Commitment] = []
+    for item in chain:
+        start = max(item.effective_from, since) if since else item.effective_from
+        while out and out[-1].effective_from >= start:      # 쓰이기 전에 바뀐 약속은 뺀다
+            out.pop()
+        out.append(replace(item, effective_from=start))
+    return out
+
+
 def follow(conn: sqlite3.Connection, cfg: SlowConfig, pair: Pair,
            c: Commitment | None) -> dict[str, Any] | None:
-    """지금의 약속으로 센 따라가기 기록. 약속이 없거나 아직 가격이 없으면 None."""
+    """지금의 약속으로 센 따라가기 기록. 약속이 없거나 아직 가격이 없으면 None.
+
+    carried_loss: 크기를 바꾸기 전의 기록들에서 잃은 금액 (0 이상). 견딜 손실과 비교할 때는
+    이것을 더한다. 내 기록의 고점 대비 하락도 앞의 기록에서 이어받는다.
+    """
     if c is None:
         return None
     signal = prices.load(conn, pair.signal)
     hold, panic_hold = prices.load(conn, pair.hold), prices.load(conn, pair.panic_symbol)
     fear = prices.load(conn, cfg.fear_index)
+    chain = _segments(conn, c)
+    down, lost = 0.0, 0.0            # 앞의 기록들에서 이어받은 하락(비율)과 잃은 금액
+    for prev, nxt in pairwise(chain):
+        # 새 기록은 시작하는 날의 종가에서 출발한다. 앞의 기록은 그 종가까지 센다.
+        at = start_index(signal.days, nxt)
+        until = signal.days[at] if at is not None else date.max
+        part = [p for p in my_track(conn, cfg, pair, prev, signal, hold, panic_hold)
+                if p.day <= until]
+        sm = summarize(part, prev.total_amount, prev.total_amount / (1 + down))
+        if sm is not None:
+            down = sm.drawdown
+            lost = max(0.0, lost + prev.total_amount - sm.value)
+    c = chain[-1]
     rule = rule_track(cfg, pair, c, signal, hold, panic_hold, fear)
     if not rule:
         return None
     mine = my_track(conn, cfg, pair, c, signal, hold, panic_hold)
     return {"since": rule[0].day, "days": len(rule),
-            "rule": summarize(rule, c.total_amount), "mine": summarize(mine, c.total_amount),
+            "rule": summarize(rule, c.total_amount),
+            "mine": summarize(mine, c.total_amount, c.total_amount / (1 + down)),
+            "carried_loss": lost, "carried_drawdown": down,
             "monthly": monthly(rule, mine, c.total_amount)}
