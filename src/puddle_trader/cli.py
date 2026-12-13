@@ -272,6 +272,7 @@ def ui(
         typer.echo("[UI] 데모: 가상 데이터로 약 3분짜리 시나리오를 보여줍니다. "
                    "실제 주문은 없고 키도 필요 없어요.")
         ui_app.start_watch()
+    ui_app.start_slow_schedule()     # "천천히": 정해 둔 시각이 지나면 하루 한 번 스스로 점검
     if open_browser:
         webbrowser.open(url)
     def announce(access) -> None:
@@ -773,7 +774,7 @@ def slow_check() -> None:
     from datetime import datetime, timezone
 
     from .config import today_kst
-    from .slow import daily, ledger, prices, sizing
+    from .slow import prices, runner
     from .slow.settings import SlowConfig
 
     cfg = SlowConfig.load()
@@ -781,30 +782,17 @@ def slow_check() -> None:
         typer.echo("config/slow.yaml 에 점검할 종목 짝(pairs)이 없어요.")
         raise typer.Exit(1)
     conn = _open_db()
-    new_tasks = []
     try:
-        result = daily.check(conn, cfg, prices.default_source(cfg.source),
-                             datetime.now(timezone.utc))
-        commitment = sizing.current(conn, today_kst())
-        for r in result.pairs:
-            new_tasks += ledger.plan(conn, cfg, r, commitment)
-        waiting = ledger.tasks(conn, "pending")
+        out = runner.run(conn, cfg, prices.default_source(cfg.source),
+                         datetime.now(timezone.utc), today_kst())
     finally:
         conn.close()
-    for line in daily.sentences(result, cfg):
+    for line in runner.lines(out, cfg):
         typer.echo(line)
-    if not result.ok:
+    if not out.result.ok:
         raise typer.Exit(1)
-    if commitment is None:
-        typer.echo("크기를 아직 정하지 않아서 할 일은 만들지 않았어요. "
-                   "`tradebot slow size --total … --max-loss …`")
-    for task in new_tasks:
-        title, body = ledger.notice(task)
-        typer.echo(f"{title}\n  {body}  (끝나면 `tradebot slow done {task.id}`)")
+    for title, body in out.notices:
         _slow_notify(title, body)
-    old = [t for t in waiting if t.id not in {n.id for n in new_tasks}]
-    if old:
-        typer.echo("밀린 할 일: " + ", ".join(f"{t.id}번 {ledger.headline(t)}" for t in old))
 
 
 def _slow_notify(title: str, body: str) -> None:
@@ -836,7 +824,7 @@ def slow_size(
     늘리는 변경은 다음 거래일부터 적용된다.
     """
     from .config import today_kst
-    from .slow import ledger, sizing
+    from .slow import ledger, runner, sizing
     from .slow.settings import SlowConfig
 
     cfg = SlowConfig.load()
@@ -857,7 +845,9 @@ def slow_size(
             try:
                 c = sizing.commit(conn, worst, today, total=total, max_loss=max_loss,
                                   trend_weight=None if trend_weight < 0 else trend_weight,
-                                  panic_weight=panic_weight, pledge=pledge)
+                                  panic_weight=panic_weight, pledge=pledge,
+                                  drawdown=runner.drawdown_now(conn, cfg, today),
+                                  block_below=runner.DRAWDOWN_BLOCK)
             except sizing.SizingError as exc:
                 typer.echo(f"받지 않았어요: {exc}")
                 raise typer.Exit(1) from None
@@ -1012,4 +1002,74 @@ def _slow_report(cfg, pair, trend: dict, panic: dict) -> list[str]:
               "비용은 갈아탈 때마다 한쪽 "
               f"{cfg.switch_cost * 100:.2f}% 로 넣었고, 세금과 환율은 넣지 않았습니다.", ""]
     return lines
+
+
+@slow_app.command("follow")
+def slow_follow() -> None:
+    """따라가기 기록: 크기를 정한 날부터 '규칙대로였다면'과 '내 기록'을 달마다 나란히 보여 준다."""
+    from .config import today_kst
+    from .slow import runner, sizing, track
+    from .slow.settings import SlowConfig
+
+    cfg = SlowConfig.load()
+    conn = _open_db()
+    try:
+        c = sizing.current(conn, today_kst())
+        f = track.follow(conn, cfg, cfg.pairs[0], c) if cfg.pairs else None
+        now_mode = runner.mode(conn)
+    finally:
+        conn.close()
+    if c is None or f is None:
+        typer.echo("아직 기록이 없어요. 크기를 정한 뒤(`tradebot slow size`) 첫 거래일의 종가가 "
+                   "들어오면 시작돼요.")
+        return
+    label = "연습으로 따라가는 중" if now_mode == "practice" else "직접 주문하며 따라가는 중"
+    typer.echo(f"{f['since']} 부터 {f['days']}거래일 · {label} · 시작 {c.total_amount:,.0f}원")
+    for name, s in (("규칙대로였다면", f["rule"]), ("내 기록", f["mine"])):
+        typer.echo(f"  {name}: {s.value:,.0f}원 ({s.change * 100:+.1f}%) · 고점 대비 "
+                   f"{s.drawdown * 100:.1f}%")
+    for m in f["monthly"]:
+        typer.echo(f"    {m['month']}  규칙대로 {m['rule'] * 100:+6.1f}%   내 기록 "
+                   f"{m['mine'] * 100:+6.1f}%")
+    typer.echo("환율과 세금은 넣지 않았고, 현금으로 있는 돈의 이자는 0 으로 쳤어요.")
+
+
+@slow_app.command("audit")
+def slow_audit(days: int = typer.Option(30, "--days", help="최근 며칠의 기록을 볼지")) -> None:
+    """규칙 대조: 기록해 둔 신호를 지금의 가격으로 다시 계산해 어긋난 날을 찾는다."""
+    from .slow import audit
+    from .slow.settings import SlowConfig
+
+    cfg = SlowConfig.load()
+    conn = _open_db()
+    try:
+        found = [m for pair in cfg.pairs for m in audit.recheck(conn, cfg, pair, days)]
+    finally:
+        conn.close()
+    if not found:
+        typer.echo(f"최근 {days}거래일의 기록이 다시 계산한 값과 모두 같아요.")
+    for m in found:
+        typer.echo(f"[확인 필요] {m.day} {m.rule}: 기록 {m.recorded} / 다시 계산 {m.recomputed}")
+    if found:
+        raise typer.Exit(1)
+
+
+@slow_app.command("mode")
+def slow_mode(
+    real: bool = typer.Option(False, "--real", help="직접 주문하며 따라가는 것으로 바꾼다"),
+    practice: bool = typer.Option(False, "--practice", help="연습으로 따라가는 것으로 바꾼다"),
+) -> None:
+    """연습으로 따라가는지, 직접 주문하며 따라가는지 적어 둔다. 어느 쪽이든 주문은 넣지 않는다."""
+    from .slow import runner
+
+    conn = _open_db()
+    try:
+        if real != practice:
+            runner.mark_set(conn, "mode", "real" if real else "practice")
+        now_mode = runner.mode(conn)
+    finally:
+        conn.close()
+    typer.echo("지금은 직접 주문하며 따라가는 중이에요. 알림에 [연습] 표시가 붙지 않아요."
+               if now_mode == "real" else
+               "지금은 연습으로 따라가는 중이에요. 실제 돈 없이 알림과 '했어요'만 해 봅니다.")
 

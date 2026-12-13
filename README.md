@@ -69,6 +69,8 @@ tradebot slow check                    # 일별 종가로 두 규칙의 상태�
 tradebot slow history                  # 같은 규칙을 지난 가격에 돌린 성적표 (가장 깊은 하락부터)
 tradebot slow size --total 10000000 --max-loss 2000000   # 견딜 손실에서 최대 비중을 계산해 크기를 정한다
 tradebot slow tasks                    # 할 일 목록. 직접 주문한 뒤 `tradebot slow done <번호>`
+tradebot slow follow                   # "규칙대로였다면"과 "내 기록"을 달마다 나란히
+tradebot slow audit                    # 기록해 둔 신호를 지금 가격으로 다시 계산해 대조
 ```
 
 지연 측정 방법과 결과는 [docs/LATENCY.md](docs/LATENCY.md),

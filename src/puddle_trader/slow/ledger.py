@@ -115,8 +115,10 @@ def plan(conn: sqlite3.Connection, cfg: SlowConfig, result: PairResult,
                          changed, due, why, late=changed < day)
                 new += [t] if t else []
             elif not want_hold and held is not None:
-                t = _add(conn, pair.name, TREND, SELL, pair.hold, None, changed, due,
-                         "추세 신호가 '현금으로 있기'로 바뀌었어요", late=changed < day)
+                why = ("추세 신호가 '현금으로 있기'로 바뀌었어요" if result.trend_changed
+                       else "규칙은 지금 '현금으로 있기'예요 (아직 팔지 않았어요)")
+                t = _add(conn, pair.name, TREND, SELL, pair.hold, None, changed, due, why,
+                         late=changed < day)
                 new += [t] if t else []
 
     # ---- 공포 주간 주머니 -----------------------------------------------------

@@ -6,7 +6,7 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import history, ledger, prices, sizing
+from . import audit, history, ledger, prices, runner, sizing, track
 from .daily import PANIC, STATE_TEXT, TREND
 from .settings import Pair, SlowConfig
 
@@ -74,6 +74,53 @@ def _task(t: ledger.Task) -> dict[str, Any]:
             "done_day": t.done_day.isoformat() if t.done_day else None, "note": t.note}
 
 
+PRACTICE_DAYS = 63       # 연습으로 따라가기: 약 3개월(거래일) 또는
+PRACTICE_TASKS = 2       # 할 일 2번을 해 보면 과정을 확인한 것으로 본다
+
+
+def _follow(f: dict[str, Any] | None, c: sizing.Commitment | None) -> dict[str, Any] | None:
+    if not f or c is None:
+        return None
+
+    def side(s: track.Summary) -> dict[str, float]:
+        return {"value": s.value, "change": s.change, "drawdown": s.drawdown}
+
+    mine = f["mine"]
+    return {"since": f["since"].isoformat(), "days": f["days"], "rule": side(f["rule"]),
+            "mine": side(mine), "monthly": f["monthly"][-12:],
+            "lost": c.total_amount - mine.value, "limit": c.max_loss,
+            "at_limit": mine.value <= c.total_amount - c.max_loss,
+            "in_drawdown": mine.drawdown < -runner.DRAWDOWN_BLOCK}
+
+
+def _steps(checked: bool, sized: bool, read: bool, practised: bool, mode: str, days: int,
+           done: int) -> list[dict[str, Any]]:
+    """천천히의 다섯 단계. 5단계는 '끝'이 없다. 프로그램이 넘겨 주지도 않는다."""
+    real = mode == "real"
+    items = [
+        ("가격 받아 점검하기", checked, "지금 점검하기를 한 번 누르면 돼요"),
+        ("크기 정하기", sized, "얼마를 쓰고 얼마까지 잃어도 되는지 적어요"),
+        ("지난 성적표 읽기", read, "가장 깊은 하락과 가장 나빴던 해를 읽고 '읽었어요'를 눌러요"),
+        ("연습으로 따라가기", practised or real,
+         f"실제 돈 없이 알림과 '했어요'를 해 봐요 ({days}거래일째, 한 일 {done}번 · "
+         f"{PRACTICE_DAYS}거래일 또는 {PRACTICE_TASKS}번이면 충분해요)"),
+        ("직접 주문하며 따라가기", False,
+         "주문은 토스 앱에서 직접 넣어요. 이 프로그램은 넘겨 주지 않고, 직접 정해서 바꿉니다"),
+    ]
+    out, open_found = [], False
+    for n, (title, ok, detail) in enumerate(items, start=1):
+        if n == 5:           # 앞의 넷을 마쳤거나 직접 하고 있다고 적었으면 '지금 여기'
+            status = "current" if real or not open_found else "locked"
+        elif ok:
+            status = "done"
+        elif not open_found:
+            status, open_found = "current", True
+        else:
+            status = "locked"
+        out.append({"n": n, "title": title, "status": status, "detail": detail})
+    return out
+
+
 def overview(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> dict[str, Any]:
     pairs = []
     worst_obj = None
@@ -105,9 +152,24 @@ def overview(conn: sqlite3.Connection, cfg: SlowConfig, today: date) -> dict[str
         pairs.append(item)
     pending = [_task(t) for t in reversed(ledger.tasks(conn, "pending"))]
     recent = [_task(t) for t in ledger.tasks(conn, limit=12) if t.status != "pending"]
+    current = sizing.current(conn, today)
+    follow = track.follow(conn, cfg, cfg.pairs[0], current) if cfg.pairs else None
+    done_count = sum(1 for t in ledger.tasks(conn, "done", limit=1000)
+                     if current and t.done_day and t.done_day >= current.effective_from)
+    mismatches = [{"day": m.day.isoformat(), "rule": m.rule, "recorded": m.recorded,
+                   "recomputed": m.recomputed}
+                  for pair in cfg.pairs for m in audit.recheck(conn, cfg, pair)]
+    now_mode = runner.mode(conn)
+    read = runner.mark_get(conn, "read_history")
+    checked = any(p["trend"] for p in pairs)
+    practised = bool(follow) and (follow["days"] >= PRACTICE_DAYS or done_count >= PRACTICE_TASKS)
     return {
         "pairs": pairs,
-        "commitment": _commitment(sizing.current(conn, today), worst_obj),
+        "follow": _follow(follow, current),
+        "mode": now_mode, "mismatches": mismatches,
+        "steps": _steps(checked, current is not None, bool(read), practised, now_mode,
+                        follow["days"] if follow else 0, done_count),
+        "commitment": _commitment(current, worst_obj),
         "waiting": _commitment(sizing.waiting(conn, today), worst_obj),
         "tasks": pending, "recent": recent,
         "rules": {"sma_days": cfg.trend.sma_days, "lookback_days": cfg.panic.lookback_days,

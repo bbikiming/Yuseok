@@ -100,11 +100,13 @@ def waiting(conn: sqlite3.Connection, today: date) -> Commitment | None:
 
 def commit(conn: sqlite3.Connection, worst: Worst, today: date, *, total: float, max_loss: float,
            trend_weight: float | None = None, panic_weight: float = 0.0,
-           pledge: str = "") -> Commitment:
+           pledge: str = "", drawdown: float = 0.0, block_below: float = 0.10) -> Commitment:
     """크기를 정한다. 견딜 손실을 넘는 크기는 받지 않는다.
 
     처음 정하는 것과 줄이는 변경은 오늘부터, 늘리는 변경(전체 금액, 견딜 손실, 어느 주머니든
     비중)은 다음 거래일부터 적용한다. 손실을 만회하려고 그날 크기를 키우는 일을 막는다.
+    drawdown: 내 기록이 고점에서 내려와 있는 정도(0 또는 음수). block_below 넘게 내려와
+    있으면 늘리는 변경은 받지 않는다.
     """
     if total <= 0 or max_loss <= 0:
         raise SizingError("전체 금액과 견딜 손실은 0보다 커야 해요")
@@ -126,6 +128,10 @@ def commit(conn: sqlite3.Connection, worst: Worst, today: date, *, total: float,
     grows = base is not None and (
         total > base.total_amount + 1e-6 or max_loss > base.max_loss + 1e-6
         or trend_weight > base.trend_weight + 1e-9 or panic_weight > base.panic_weight + 1e-9)
+    if grows and drawdown < -block_below:
+        raise SizingError(
+            f"지금은 내 기록이 고점에서 {-drawdown:.0%} 내려와 있어요. 내려와 있는 동안에는 크기를 "
+            "늘릴 수 없어요 (손실을 만회하려고 키우는 것이 가장 흔한 사고예요). 줄이는 것은 돼요")
     start = next_weekday(today) if grows else today
     conn.execute("DELETE FROM slow_commitments WHERE effective_from > ?", (today.isoformat(),))
     cur = conn.execute(

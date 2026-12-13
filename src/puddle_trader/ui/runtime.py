@@ -550,7 +550,7 @@ class UiApp:
         from datetime import timezone
 
         from ..config import today_kst
-        from ..slow import daily, ledger, prices, sizing
+        from ..slow import prices, runner
         from ..slow.settings import SlowConfig
 
         def work(task: Task) -> None:
@@ -558,23 +558,55 @@ class UiApp:
             task.set(message="일별 가격을 받는 중…")
             conn = self.db()
             try:
-                result = daily.check(conn, cfg, prices.default_source(cfg.source),
-                                     datetime.now(timezone.utc))
-                if not result.ok:
-                    task.set("error", daily.sentences(result, cfg)[0])
-                    return
-                commitment = sizing.current(conn, today_kst())
-                new = []
-                for r in result.pairs:
-                    new += ledger.plan(conn, cfg, r, commitment)
+                out = runner.run(conn, cfg, prices.default_source(cfg.source),
+                                 datetime.now(timezone.utc), today_kst())
             finally:
                 conn.close()
-            for t in new:
-                self.notifier.submit("alert", *ledger.notice(t))
-            task.set("done", f"점검했어요. 새로 생긴 할 일 {len(new)}개" if new
+            if not out.result.ok:
+                task.set("error", runner.lines(out, cfg)[0])
+                return
+            for title, body in out.notices:
+                self.notifier.submit("alert", title, body)
+            n = len(out.new_tasks)
+            task.set("done", f"점검했어요. 새로 생긴 할 일 {n}개" if n
                      else "점검했어요. 새로 생긴 할 일은 없어요")
 
         return self.slow_task.start(work)
+
+    def slow_due(self, now: datetime | None = None) -> bool:
+        """정해 둔 시각이 지났고 오늘 아직 스스로 점검하지 않았는가 (한국 시간 기준)."""
+        from ..config import _KST
+        from ..slow.settings import SlowConfig
+
+        now = (now or datetime.now(_KST)).astimezone(_KST)
+        cfg = SlowConfig.load()
+        if self.demo or not cfg.pairs or cfg.check_time is None:
+            return False
+        if now.time() < cfg.check_time:
+            return False
+        return self.load_state().get("slow_auto_day") != now.date().isoformat()
+
+    def slow_tick(self, now: datetime | None = None) -> bool:
+        """자동 점검을 할 때가 됐으면 시작한다. 켜져 있지 않던 날은 다음에 켤 때 따라잡는다."""
+        from ..config import _KST
+
+        if not self.slow_due(now):
+            return False
+        day = (now or datetime.now(_KST)).astimezone(_KST).date().isoformat()
+        self.update_state(slow_auto_day=day)
+        return self.start_slow_check()
+
+    def start_slow_schedule(self, every_seconds: float = 60.0) -> None:
+        """화면이 켜져 있는 동안 1분마다 자동 점검할 때인지 본다."""
+        def loop() -> None:
+            while not self._stop.wait(every_seconds):
+                try:
+                    self.slow_tick()
+                except Exception:  # noqa: BLE001 - 자동 점검이 화면을 멈추면 안 된다
+                    pass
+
+        self.slow_tick()
+        threading.Thread(target=loop, daemon=True).start()
 
     def shutdown(self) -> None:
         self._stop.set()

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, time
 from typing import Any
 
 from .. import config as config_mod
@@ -34,6 +34,7 @@ class SlowConfig:
     expense: float = 0.0095
     trend_published: date | None = None
     source: str = "yahoo"
+    check_time: time | None = time(7, 30)   # 화면이 켜져 있으면 이 시각(한국 시간) 뒤에 스스로 점검
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> SlowConfig:
@@ -61,6 +62,8 @@ class SlowConfig:
             expense=float(hist.get("expense", 0.0095)),
             trend_published=date.fromisoformat(str(published)) if published else None,
             source=str(raw.get("source", "yahoo")),
+            check_time=(time.fromisoformat(str(raw["check_time"]))
+                        if raw.get("check_time") else None),
         )
 
     @classmethod

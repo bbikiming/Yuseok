@@ -7,7 +7,7 @@ Puddle Trader CLI 설계·기획·구현 문서 모음.
 - [DECISIONS.md](DECISIONS.md) — 주요 설계 결정과 근거 (ADR 요약)
 - [ROADMAP.md](ROADMAP.md) — 버전별 로드맵 (v0.1~v0.5)
 - [PROFIT_PLAN.md](PROFIT_PLAN.md) — 최신화 분석 + 비용 구조 + 백테스트 우선 수익화 플랜 (2026-11)
-- [SLOW_MODE.md](SLOW_MODE.md) — 하루 한 번 종가로 두 신호를 점검해 알리고, 주문은 사람이 하는 방식의 설계. 규칙 계산, 크기 정하기, 할 일, 알림, "천천히" 화면까지 구현됨. 따라가기 기록과 보유 대조는 아직 없음
+- [SLOW_MODE.md](SLOW_MODE.md) — 하루 한 번 종가로 두 신호를 점검해 알리고, 주문은 사람이 하는 방식의 설계. 1~3단계(규칙 계산, 크기 정하기, 할 일, 알림, 화면, 따라가기 기록, 규칙 대조, 자동 점검)까지 구현됨. 계좌 보유 대조는 아직 없음
 - [STRATEGY_REVIEW.md](STRATEGY_REVIEW.md) — 전략 재검토 (2026-12): 실제 가격으로 돌린 네 가지 시험의 결과와, 공개 근거에 비춘 로직·알고리즘·설계 변경안
 - [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md) — 성공한 자동매매 사례 조사에 바탕한 성능·사용성 개선 기획 (2026-11). 근거 노트는 `research_notes/`
 

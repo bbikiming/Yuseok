@@ -28,6 +28,7 @@ from ..config import (
     today_kst,
 )
 from ..slow import ledger as slow_ledger
+from ..slow import runner as slow_runner
 from ..slow import sizing as slow_sizing
 from ..slow import view as slow_view
 from ..slow.settings import SlowConfig
@@ -506,6 +507,22 @@ class Handler(BaseHTTPRequestHandler):
             if self._remote():
                 raise ApiError(403, "크기는 컴퓨터에서만 바꿀 수 있어요")
             return self._json(self._slow_size(body))
+        if url.path in ("/api/slow/read", "/api/slow/mode"):
+            conn = app.db()
+            try:
+                if url.path == "/api/slow/read":
+                    slow_runner.mark_set(conn, "read_history", today_kst().isoformat())
+                else:
+                    # 연습인지 직접 하는지는 컴퓨터에서만 바꾼다.
+                    if self._remote():
+                        raise ApiError(403, "컴퓨터에서만 바꿀 수 있어요")
+                    new_mode = str(body.get("mode", ""))
+                    if new_mode not in ("practice", "real"):
+                        raise ApiError(400, "practice 또는 real 이어야 해요")
+                    slow_runner.mark_set(conn, "mode", new_mode)
+                return self._json({"mode": slow_runner.mode(conn)})
+            finally:
+                conn.close()
         if url.path == "/api/slow/task":
             conn = app.db()
             try:
@@ -530,7 +547,9 @@ class Handler(BaseHTTPRequestHandler):
                 max_loss=_number(body.get("max_loss"), "견딜 손실"),
                 trend_weight=None if weight in (None, "") else _number(weight, "추세 비중"),
                 panic_weight=_number(body.get("panic_weight") or 0, "공포 주간 비중"),
-                pledge=str(body.get("pledge", "")))
+                pledge=str(body.get("pledge", "")),
+                drawdown=slow_runner.drawdown_now(conn, cfg, today_kst()),
+                block_below=slow_runner.DRAWDOWN_BLOCK)
         except slow_sizing.SizingError as exc:
             raise ApiError(400, str(exc)) from None
         finally:
